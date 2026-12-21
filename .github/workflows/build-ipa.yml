@@ -1,0 +1,331 @@
+name: Build NamHungPS4Play iOS IPA (SideStore)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Ghi đè phiên bản (để trống sẽ tự lấy từ project.yml)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout NamHungPS4Play iOS
+        uses: actions/checkout@v4
+
+      - name: Install build tools (cmake, ninja, xcodegen, protobuf)
+        run: |
+          brew install cmake ninja xcodegen protobuf
+          python3 -m pip install --break-system-packages protobuf grpcio-tools
+
+      - name: Set version numbers (single source of truth from project.yml)
+        id: ver
+        run: |
+          FILE_VER=$(grep 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          INPUT_VER="${{ github.event.inputs.version }}"
+          APP_VER="${INPUT_VER:-$FILE_VER}"
+          if [ -z "$APP_VER" ]; then APP_VER="1.0.0"; fi
+          BUILD_NUM="${{ github.run_number }}"
+          COMMIT_MSG=$(git log -1 --pretty=%s | tr '\n' ' ')
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "commit_msg=${COMMIT_MSG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Version: v${APP_VER} (Build ${BUILD_NUM})"
+          sed -i '' "s/MARKETING_VERSION: .*/MARKETING_VERSION: \"${APP_VER}\"/" project.yml
+          sed -i '' "s/CURRENT_PROJECT_VERSION: .*/CURRENT_PROJECT_VERSION: \"${BUILD_NUM}\"/" project.yml
+
+      - name: Cache static iOS dependencies (libevent, opus, libchiaki)
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/ios-deps
+            Vendor/chiaki
+          key: ios-chiaki-deps-v1
+
+      - name: Cross-compile libevent (static arm64-apple-ios)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          git clone --depth 1 --branch release-2.1.12-stable https://github.com/libevent/libevent.git /tmp/libevent
+          cmake -S /tmp/libevent -B /tmp/libevent-build -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DEVENT__LIBRARY_TYPE=STATIC \
+            -DEVENT__DISABLE_OPENSSL=ON \
+            -DEVENT__DISABLE_TESTS=ON \
+            -DEVENT__DISABLE_SAMPLES=ON \
+            -DEVENT__DISABLE_BENCHMARK=ON \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ios-deps
+          ninja -C /tmp/libevent-build install
+
+      - name: Cross-compile libopus (static arm64-apple-ios)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus
+          cmake -S /tmp/opus -B /tmp/opus-build -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/ios-deps
+          ninja -C /tmp/opus-build install
+
+      - name: Cross-compile libchiaki (static arm64-apple-ios)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/streetpea/chiaki-ng.git /tmp/chiaki-ng
+          python3 - <<'PY'
+          import re
+
+          # 1. Patch lib/CMakeLists.txt for iOS libevent
+          p = "/tmp/chiaki-ng/lib/CMakeLists.txt"
+          t = open(p).read()
+          t2, n = re.subn(
+              r"if\(NOT CHIAKI_IS_SWITCH AND NOT CHIAKI_ENABLE_ANDROID\).*?endif\(\)\s*endif\(\)",
+              "if(IOS)\n\ttarget_include_directories(chiaki-lib PRIVATE /tmp/ios-deps/include)\n\ttarget_link_libraries(chiaki-lib /tmp/ios-deps/lib/libevent_core.a /tmp/ios-deps/lib/libevent_pthreads.a)\nendif()",
+              t, count=1, flags=re.S
+          )
+          assert n == 1, "lib/CMakeLists.txt patch failed"
+          open(p, "w").write(t2)
+
+          # 2. Patch lib/config.h.in so CHIAKI_LIB_ENABLE_MBEDTLS is defined in generated chiaki/config.h
+          p = "/tmp/chiaki-ng/lib/config.h.in"
+          t = open(p).read()
+          target = "#endif // CHIAKI_CONFIG_H"
+          assert target in t, "lib/config.h.in anchor missing"
+          t2 = t.replace(
+              target,
+              "#ifndef CHIAKI_LIB_ENABLE_MBEDTLS\n#define CHIAKI_LIB_ENABLE_MBEDTLS 1\n#endif\n\n" + target,
+              1
+          )
+          open(p, "w").write(t2)
+
+          # 3. Patch lib/src/rpcrypt.c 16-byte stack buffer overflow on SHA-256 HMAC under mbedtls
+          p = "/tmp/chiaki-ng/lib/src/rpcrypt.c"
+          t = open(p).read()
+          old = "uint8_t hmac[CHIAKI_RPCRYPT_KEY_SIZE];"
+          assert t.count(old) == 1, f"rpcrypt.c expected 1 match, got {t.count(old)}"
+          open(p, "w").write(t.replace(old, "uint8_t hmac[32];", 1))
+
+          # 4. Patch lib/src/ctrl.c unguarded display_sink.cantdisplay_cb calls
+          p = "/tmp/chiaki-ng/lib/src/ctrl.c"
+          t = open(p).read()
+          old = "ctrl->session->display_sink.cantdisplay_cb("
+          assert t.count(old) == 3, f"ctrl.c expected 3 matches, got {t.count(old)}"
+          open(p, "w").write(t.replace(old, "if(ctrl->session->display_sink.cantdisplay_cb) ctrl->session->display_sink.cantdisplay_cb("))
+
+          # 5. Patch lib/src/senkusha.c 30s timeout and missing state_failed check
+          p = "/tmp/chiaki-ng/lib/src/senkusha.c"
+          t = open(p).read()
+          old_to = "#define CONNECT_TIMEOUT_MS 30000"
+          old_pred = "return senkusha->state_finished || senkusha->should_stop;"
+          assert t.count(old_to) == 1, "senkusha CONNECT_TIMEOUT_MS missing"
+          assert t.count(old_pred) == 1, "senkusha state_finished_cond_check missing"
+          t = t.replace(old_to, "#define CONNECT_TIMEOUT_MS 4000", 1)
+          t = t.replace(old_pred, "return senkusha->state_finished || senkusha->state_failed || senkusha->should_stop;", 1)
+          open(p, "w").write(t)
+
+          # 6. Patch lib/src/streamconnection.c missing state_failed check
+          p = "/tmp/chiaki-ng/lib/src/streamconnection.c"
+          t = open(p).read()
+          old_sc = "return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;"
+          assert t.count(old_sc) == 1, "streamconnection state_finished_cond_check missing"
+          open(p, "w").write(t.replace(old_sc, "return stream_connection->state_finished || stream_connection->state_failed || stream_connection->should_stop || stream_connection->remote_disconnected;", 1))
+
+          print("All chiaki-ng patches applied OK")
+          PY
+          cmake -S /tmp/chiaki-ng -B /tmp/chiaki-build -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/ios-deps \
+            -DCHIAKI_ENABLE_TESTS=OFF \
+            -DCHIAKI_ENABLE_CLI=OFF \
+            -DCHIAKI_ENABLE_GUI=OFF \
+            -DCHIAKI_ENABLE_BOREALIS=OFF \
+            -DCHIAKI_ENABLE_SETSU=OFF \
+            -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
+            -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF \
+            -DCHIAKI_ENABLE_PI_DECODER=OFF \
+            -DCHIAKI_ENABLE_SPEEX=OFF \
+            -DCHIAKI_ENABLE_RUDP=OFF \
+            -DCHIAKI_LIB_ENABLE_OPUS=ON \
+            -DOpus_INCLUDE_DIRS=/tmp/ios-deps/include \
+            -DOpus_LIBRARIES=/tmp/ios-deps/lib/libopus.a \
+            -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
+            -DCHIAKI_LIB_ENABLE_MBEDTLS=ON \
+            -DCHIAKI_LIB_MBEDTLS_EXTERNAL_PROJECT=ON \
+            -DMBEDTLS_FATAL_WARNINGS=OFF \
+            -DCMAKE_C_FLAGS="-Wno-error" \
+            -DCHIAKI_LIB_JSONC_EXTERNAL_PROJECT=ON \
+            -DCHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT=ON \
+            -DCHIAKI_USE_SYSTEM_CURL=OFF \
+            -DCURL_USE_SECTRANSP=ON \
+            -DCURL_USE_OPENSSL=OFF \
+            -DCURL_USE_MBEDTLS=OFF \
+            -DUSE_LIBIDN2=OFF \
+            -DENABLE_THREADED_RESOLVER=ON
+          ninja -C /tmp/chiaki-build chiaki-lib
+
+          mkdir -p Vendor/chiaki/include Vendor/chiaki/lib
+          cp -r /tmp/chiaki-ng/lib/include/chiaki Vendor/chiaki/include/
+          cp -r /tmp/chiaki-build/lib/include/chiaki/* Vendor/chiaki/include/chiaki/
+          cp -r /tmp/chiaki-build/_deps/mbedtls-src/include/* Vendor/chiaki/include/
+          cp -r /tmp/ios-deps/include/opus Vendor/chiaki/include/
+          cp /tmp/chiaki-build/lib/libchiaki.a Vendor/chiaki/lib/
+          cp /tmp/ios-deps/lib/libevent_core.a /tmp/ios-deps/lib/libevent_pthreads.a /tmp/ios-deps/lib/libopus.a Vendor/chiaki/lib/
+          find /tmp/chiaki-build -name "*.a" -exec cp -n {} Vendor/chiaki/lib/ \;
+          ls -la Vendor/chiaki/lib/
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build Unsigned Release App (iOS)
+        run: |
+          set -o pipefail
+          if ! xcodebuild \
+            -project NamHungPS4Play.xcodeproj \
+            -scheme NamHungPS4Play \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee xcodebuild.log; then
+            echo "=== XCODEBUILD ERRORS ==="
+            grep -E "error:|BUILD FAILED" xcodebuild.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+
+      - name: Package NamHungPS4Play.ipa
+        id: pkg
+        run: |
+          mkdir -p dist/Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: .app bundle not found!"
+            exit 1
+          fi
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry NamHungPS4Play.ipa Payload
+          IPA_SIZE=$(stat -f%z NamHungPS4Play.ipa)
+          echo "ipa_size=${IPA_SIZE}" >> "$GITHUB_OUTPUT"
+          ls -lh NamHungPS4Play.ipa
+
+      - name: Generate SideStore source.json
+        env:
+          APP_VER: ${{ steps.ver.outputs.app_ver }}
+          BUILD_NUM: ${{ steps.ver.outputs.build_num }}
+          IPA_SIZE: ${{ steps.pkg.outputs.ipa_size }}
+          COMMIT_MSG: ${{ steps.ver.outputs.commit_msg }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          app_ver = os.environ["APP_VER"]
+          build_num = os.environ["BUILD_NUM"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          commit_msg = os.environ.get("COMMIT_MSG", "").strip()
+          iso_date = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+          desc = f"Phiên bản v{app_ver} (Build {build_num})"
+          if commit_msg:
+              desc += f": {commit_msg}"
+          data = {
+              "name": "HUNG NEXUS",
+              "identifier": "site.namhung.ps4play.source",
+              "subtitle": "HUNG // NEXUS — Cyber Command của Hùng: Solar Deye 6kW, AI Vision, PS4 Pro 1080p60",
+              "description": "Nguồn cài đặt & cập nhật tự động HUNG NEXUS (SwiftUI Native Cyberpunk) của Hùng qua SideStore.",
+              "iconURL": "https://home.namhung.site/ps4-play/icon-180.png?v=3",
+              "tintColor": "#00F0FF",
+              "apps": [
+                  {
+                      "name": "HUNG NEXUS",
+                      "bundleIdentifier": "site.namhung.ps4play",
+                      "developerName": "COMMANDER HUNG",
+                      "subtitle": "HUNG // NEXUS — Cyber Command của Hùng: Solar Deye 6kW, Camera AI & PS4 Pro 1080p60",
+                      "localizedDescription": "HUNG NEXUS (chủ sở hữu: Hùng) — Giao diện Cyberpunk Neon-Noir toàn hệ thống hợp nhất Tổng quan Server, Camera AI Frigate, Solar Deye 6kW, Bộ Đàm Mini, Kho Share và PS4 Pro Remote Play 1080p 60fps (libchiaki + VideoToolbox + Metal 120Hz CAS + Flydigi Vader 4 Pro).",
+                      "iconURL": "https://home.namhung.site/ps4-play/icon-180.png?v=3",
+                      "tintColor": "#00F0FF",
+                      "versions": [
+                          {
+                              "version": app_ver,
+                              "buildVersion": str(build_num),
+                              "date": iso_date,
+                              "localizedDescription": desc,
+                              "downloadURL": f"https://home.namhung.site/api/ios-ps4play/NamHungPS4Play.ipa?v={app_ver}-{build_num}",
+                              "size": ipa_size,
+                              "minOSVersion": "16.0"
+                          }
+                      ],
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSLocalNetworkUsageDescription": "Kết nối trực tiếp máy chủ Nam Hùng HUB, Camera AI và PS4 Pro Remote Play trong mạng LAN nội bộ.",
+                              "NSMicrophoneUsageDescription": "Thu âm giọng nói để phát bộ đàm trực tiếp qua loa Google Home Mini ở cửa hàng.",
+                              "NSCameraUsageDescription": "Quét mã QR trên màn hình máy khách để kích hoạt bản quyền phần mềm POS.",
+                              "NSPhotoLibraryUsageDescription": "Chọn ảnh chụp màn hình mã QR khách gửi qua Zalo để cấp bản quyền POS."
+                          }
+                      }
+                  }
+              ],
+              "news": []
+          }
+          with open("dist/source.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print(json.dumps(data, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NamHungPS4Play-iOS-v${{ steps.ver.outputs.app_ver }}-b${{ steps.ver.outputs.build_num }}
+          path: |
+            dist/NamHungPS4Play.ipa
+            dist/source.json
+
+      - name: Publish GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "HUNG NEXUS iOS v${{ steps.ver.outputs.app_ver }} (Build ${{ steps.ver.outputs.build_num }})"
+          body: |
+            **Phiên bản:** `v${{ steps.ver.outputs.app_ver }}` (Build `${{ steps.ver.outputs.build_num }}`)
+            **Nội dung:** ${{ steps.ver.outputs.commit_msg }}
+
+            - Thêm nguồn trong SideStore: `https://home.namhung.site/api/ios-ps4play/source.json`
+            - Hoặc tải trực tiếp `NamHungPS4Play.ipa` bên dưới.
+          files: |
+            dist/NamHungPS4Play.ipa
+            dist/source.json
+          make_latest: true

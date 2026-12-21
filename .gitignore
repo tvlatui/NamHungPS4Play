@@ -1,0 +1,6 @@
+build/
+dist/
+Vendor/
+*.xcodeproj/
+xcodebuild.log
+.DS_Store
