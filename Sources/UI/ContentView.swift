@@ -10,16 +10,16 @@ struct ContentView: View {
                 SolarCyberBackdrop()
 
                 VStack(spacing: 0) {
-                    // Swipeable 5-page container (Overview | Camera | Solar | PS4 | Utilities)
+                    // Swipeable 5-page container (Cinema | Camera | Overview [Center] | PS4 | Utilities)
                     TabView(selection: $store.selectedTab) {
-                        OverviewView()
-                            .tag(HubTab.overview)
+                        CinemaView(showBackButton: false)
+                            .tag(HubTab.cinema)
 
                         CameraView()
                             .tag(HubTab.camera)
 
-                        SolarView()
-                            .tag(HubTab.solar)
+                        OverviewView()
+                            .tag(HubTab.overview)
 
                         PS4LobbyView(session: remotePlay)
                             .tag(HubTab.ps4)
@@ -65,12 +65,12 @@ struct HubBottomTabBar: View {
 
     private func accentColor(for tab: HubTab) -> Color {
         if AppThemeManager.current != .cyberpunk {
-            return tab == .solar ? CyberTheme.yellow : CyberTheme.cyan
+            return tab == .overview ? CyberTheme.yellow : CyberTheme.cyan
         }
         switch tab {
-        case .overview:  return CyberTheme.cyan
+        case .cinema:    return CyberTheme.red
         case .camera:    return CyberTheme.magenta
-        case .solar:     return CyberTheme.yellow
+        case .overview:  return CyberTheme.yellow
         case .ps4:       return CyberTheme.cyan
         case .utilities: return CyberTheme.green
         }
@@ -84,7 +84,7 @@ struct HubBottomTabBar: View {
         HStack(spacing: 0) {
             ForEach(HubTab.allCases) { tab in
                 let isSelected = selectedTab == tab
-                let isCenter = tab == .solar
+                let isCenter = tab == .overview
                 let activeColor = accentColor(for: tab)
 
                 Button {

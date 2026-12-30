@@ -41,8 +41,8 @@ struct CyberChamferShape: Shape {
     }
 }
 
-// MARK: - Main Solar View
-struct SolarView: View {
+// MARK: - Embedded Solar Cluster (Roof Diagram + 4 Stat Cards) for Overview & SolarView
+struct SolarDashboardCluster: View {
     @EnvironmentObject private var store: HubStore
 
     private static let timeFmt: DateFormatter = {
@@ -52,281 +52,225 @@ struct SolarView: View {
     }()
 
     var body: some View {
-        ZStack {
-            if let d = store.deye, d.ok == true, let m = d.metrics {
-                let pvW = max(0, m.pvPowerW ?? 0)
-                let loadW = max(0, m.loadPowerW ?? 0)
-                let soc = m.batterySoc ?? 0
-                let batW = Int(round(m.batteryPowerW ?? 0))
-                let absBatW = abs(batW)
-                let isCharging = (m.batteryStatus == "Charging") || batW < -10
-                let isDischarging = (m.batteryStatus == "Discharging") || batW > 10
-                let gridOnline = (m.gridVolt ?? 0) > 100
-                let gridW = max(0, m.gridPowerW ?? 0)
-                let hw = d.hw
-                let mo = d.monthly
-                let ov = d.overnight?.tonight ?? d.overnight?.lastNight
-                let isDay = store.weather?.current?.isDay ?? (pvW > 20)
-                let nowClock = Self.timeFmt.string(from: Date())
+        if let d = store.deye, d.ok == true, let m = d.metrics {
+            let pvW = max(0, m.pvPowerW ?? 0)
+            let loadW = max(0, m.loadPowerW ?? 0)
+            let soc = m.batterySoc ?? 0
+            let batW = Int(round(m.batteryPowerW ?? 0))
+            let absBatW = abs(batW)
+            let isCharging = (m.batteryStatus == "Charging") || batW < -10
+            let isDischarging = (m.batteryStatus == "Discharging") || batW > 10
+            let gridOnline = (m.gridVolt ?? 0) > 100
+            let gridW = max(0, m.gridPowerW ?? 0)
+            let hw = d.hw
+            let mo = d.monthly
+            let ov = d.overnight?.tonight ?? d.overnight?.lastNight
+            let isDay = store.weather?.current?.isDay ?? (pvW > 20)
+            let nowClock = Self.timeFmt.string(from: Date())
+            let activeTheme = AppThemeManager.current
+            let online = hw?.loggerOnline ?? true
+            let ms = hw?.loggerLatencyMs ?? 8
 
-                GeometryReader { geo in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            // 1. Top Terminal Status Row
-                            let activeTheme = AppThemeManager.current
-                            HStack {
-                                Text("// HUNG.NEXUS · SOLAR SUN-6K")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .tracking(1.2)
-                                    .foregroundStyle(activeTheme.isLightBackdrop ? CyberTheme.headerInk.opacity(0.65) : CyberPal.cyan)
-                                Spacer()
-                                let online = hw?.loggerOnline ?? true
-                                let ms = hw?.loggerLatencyMs ?? 8
-                                Text(online ? "● ONLINE · \(ms)ms" : "● OFFLINE")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .tracking(1.0)
-                                    .foregroundStyle(online ? CyberPal.green : CyberPal.red)
+            VStack(alignment: .leading, spacing: 11) {
+                CyberSectionHeader(
+                    title: "// SOLAR DEYE 6KW",
+                    trailing: online ? "● ONLINE · \(ms)ms" : "● OFFLINE",
+                    accent: CyberPal.yellow
+                )
+
+                // 2-Sloped Roof House Diagram (8 Panels + Devices)
+                CyberDualRoofHouseDiagram(
+                    pvW: pvW,
+                    loadW: loadW,
+                    soc: soc,
+                    batW: batW,
+                    absBatW: absBatW,
+                    batTempC: m.batteryTempC ?? 0,
+                    invTempC: m.tempC ?? 0,
+                    isCharging: isCharging,
+                    isDischarging: isDischarging,
+                    gridOnline: gridOnline,
+                    gridW: gridW,
+                    gridTier: mo?.gridTier ?? 1,
+                    gridVnd: mo?.gridVndWithVat ?? 0,
+                    gridKwh: mo?.gridKwh ?? 0,
+                    isDay: isDay,
+                    clockStr: nowClock
+                )
+                .aspectRatio(968.0 / 636.0, contentMode: .fit)
+
+                // 4 Stat Cards (2x2 Grid)
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 11),
+                        GridItem(.flexible(), spacing: 11)
+                    ],
+                    spacing: 11
+                ) {
+                    // Card 1: CHỈ SỐ NẮNG
+                    CyberStatCard(accent: CyberPal.yellow, title: "// CHỈ SỐ NẮNG") {
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(String(format: "%.1f", m.dailyKwh ?? 0))
+                                .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
+                                .foregroundStyle(CyberPal.yellow)
+                                .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.yellow.opacity(0.45), radius: 8)
+                            Text("kWh")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundStyle(CyberPal.yellow.opacity(0.9))
+                        }
+                        Text("Sản xuất hôm nay")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CyberPal.muted)
+                        if let mo {
+                            HStack(spacing: 3) {
+                                Text("Tiết kiệm:")
+                                    .foregroundStyle(CyberPal.softText)
+                                Text(HubFormat.vnd(mo.savedVndWithVat))
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(CyberPal.green)
                             }
+                            .font(.system(size: 10.5))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
 
-                            // 2. Adaptive Hero Title (RGB Glitch on Cyberpunk, Clean/CRT/Luxury on others)
-                            ZStack(alignment: .leading) {
-                                if activeTheme.hasGlitchHeader {
-                                    Text("DEYE HYBRID 6KW")
-                                        .font(.system(size: 31, weight: .black, design: .rounded))
-                                        .tracking(0.8)
-                                        .foregroundStyle(CyberPal.magenta.opacity(0.85))
-                                        .offset(x: 1.8, y: 0)
-                                    Text("DEYE HYBRID 6KW")
-                                        .font(.system(size: 31, weight: .black, design: .rounded))
-                                        .tracking(0.8)
-                                        .foregroundStyle(CyberPal.cyan.opacity(0.85))
-                                        .offset(x: -1.8, y: 0)
-                                }
-                                Text("DEYE HYBRID 6KW")
-                                    .font(.system(size: 31, weight: .black, design: activeTheme == .pipboy || activeTheme == .nothing ? .monospaced : .rounded))
-                                    .tracking(activeTheme == .nothing ? 2.0 : 0.8)
-                                    .foregroundStyle(CyberTheme.headerInk)
-                                    .shadow(color: activeTheme.hasGlitchHeader ? CyberPal.magenta.opacity(0.55) : (activeTheme == .pipboy ? CyberPal.green.opacity(0.5) : .clear), radius: 10)
-                            }
+                            Text("Thực dùng \(String(format: "%.1f", mo.netSavedKwh ?? 0)) kWh (PV \(String(format: "%.1f", mo.pvKwh ?? 0)) − Hao \(String(format: "%.0f", mo.selfLossKwh ?? 0)))")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(CyberPal.softText.opacity(0.88))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
 
-                            Text("8× AIKO 650W · 5.2 kWp · PIN \(Int(m.batteryCapAh ?? 314))Ah")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .tracking(0.8)
-                                .foregroundStyle(activeTheme.isLightBackdrop ? CyberTheme.headerInk.opacity(0.8) : CyberPal.yellow)
-
-                            Text("// CHỦ SỞ HỮU: HÙNG · MÔ HÌNH 2 MÁI · \(nowClock)")
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                .tracking(1.0)
-                                .foregroundStyle(activeTheme.isLightBackdrop ? CyberTheme.headerInk.opacity(0.55) : CyberPal.muted)
-                                .padding(.top, 2)
-
-                            Spacer(minLength: 4)
-
-                            // 3. Cyberpunk 2-Sloped Roof House Diagram (8 Panels + Devices in exact positions)
-                            CyberDualRoofHouseDiagram(
-                                pvW: pvW,
-                                loadW: loadW,
-                                soc: soc,
-                                batW: batW,
-                                absBatW: absBatW,
-                                batTempC: m.batteryTempC ?? 0,
-                                invTempC: m.tempC ?? 0,
-                                isCharging: isCharging,
-                                isDischarging: isDischarging,
-                                gridOnline: gridOnline,
-                                gridW: gridW,
-                                gridTier: mo?.gridTier ?? 1,
-                                gridVnd: mo?.gridVndWithVat ?? 0,
-                                gridKwh: mo?.gridKwh ?? 0,
-                                isDay: isDay,
-                                clockStr: nowClock
-                            )
-                            .aspectRatio(968.0 / 636.0, contentMode: .fit)
-
-                            Spacer(minLength: 6)
-
-                            // 4. 2x2 Chamfered Stat Cards (exact layout from House.dc.html)
-                            LazyVGrid(
-                                columns: [
-                                    GridItem(.flexible(), spacing: 11),
-                                    GridItem(.flexible(), spacing: 11)
-                                ],
-                                spacing: 11
-                            ) {
-                            // Card 1: CHỈ SỐ NẮNG
-                            CyberStatCard(accent: CyberPal.yellow, title: "// CHỈ SỐ NẮNG") {
-                                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                    Text(String(format: "%.1f", m.dailyKwh ?? 0))
-                                        .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
-                                        .foregroundStyle(CyberPal.yellow)
-                                        .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.yellow.opacity(0.45), radius: 8)
-                                    Text("kWh")
-                                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                                        .foregroundStyle(CyberPal.yellow.opacity(0.9))
-                                }
-                                Text("Sản xuất hôm nay")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(CyberPal.muted)
-                                if let mo {
-                                    HStack(spacing: 3) {
-                                        Text("Tiết kiệm:")
-                                            .foregroundStyle(CyberPal.softText)
-                                        Text(HubFormat.vnd(mo.savedVndWithVat))
-                                            .fontWeight(.bold)
-                                            .foregroundStyle(CyberPal.green)
-                                    }
-                                    .font(.system(size: 10.5))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-
-                                    Text("Thực dùng \(String(format: "%.1f", mo.netSavedKwh ?? 0)) kWh (PV \(String(format: "%.1f", mo.pvKwh ?? 0)) − Hao \(String(format: "%.0f", mo.selfLossKwh ?? 0)))")
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(CyberPal.softText.opacity(0.88))
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-
-                            // Card 2: PIN LƯU TRỮ
-                            let bh = d.batteryHealth
-                            let bhAccent: Color = (bh?.status == "alert") ? CyberPal.red : ((bh?.status == "warn") ? CyberPal.yellow : CyberPal.green)
-                            CyberStatCard(accent: bhAccent, title: "// PIN LƯU TRỮ") {
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text("\(Int(round(soc)))%")
-                                        .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
-                                        .foregroundStyle(CyberPal.green)
-                                        .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.green.opacity(0.45), radius: 8)
-                                    if let v = bh?.currentVolt, let cellV = bh?.avgCellVolt {
-                                        Text("\(String(format: "%.2fV", v)) (\(String(format: "%.2fV", cellV)))")
-                                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(CyberPal.cyan)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
-                                    }
-                                }
-                                if let bh, let lbl = bh.label, !lbl.isEmpty {
-                                    Text("● \(lbl)\(bh.sohPercent != nil ? " · SOH ~\(bh.sohPercent!)%" : "")")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundStyle(bhAccent)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.8)
-                                }
-                                Text("Nhiệt độ pin \(String(format: "%.1f°C", m.batteryTempC ?? 0))")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(CyberPal.muted)
-                                if let ov {
-                                    HStack(spacing: 3) {
-                                        Text("Xả tối (\(ov.startTime ?? "--:--")):")
-                                            .foregroundStyle(CyberPal.softText)
-                                        Text(String(format: "%.2f kWh", ov.dischargedKwh ?? 0))
-                                            .fontWeight(.bold)
-                                            .foregroundStyle(CyberPal.magenta)
-                                    }
-                                    .font(.system(size: 10.5))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-
-                                    Text("Pin \(Int(ov.startSoc ?? 100))% → \(Int(ov.endSoc ?? soc))% (−\(Int(ov.socDrop ?? 0))%)")
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(CyberPal.softText.opacity(0.88))
-                                        .lineLimit(1)
-                                } else {
-                                    Text("Trạng thái: \(isCharging ? "Đang sạc" : (isDischarging ? "Đang xả" : "Chờ"))")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(CyberPal.softText)
-                                }
-                            }
-
-                            // Card 3: TẢI NHÀ
-                            CyberStatCard(accent: CyberPal.orange, title: "// TẢI NHÀ") {
-                                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                    Text(String(format: "%.1f", m.dailyLoadKwh ?? 0))
-                                        .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
-                                        .foregroundStyle(CyberPal.orange)
-                                        .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.orange.opacity(0.45), radius: 8)
-                                    Text("kWh")
-                                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                                        .foregroundStyle(CyberPal.orange.opacity(0.9))
-                                }
-                                Text("Hôm nay")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(CyberPal.muted)
-                                if let mo {
-                                    Text("Tháng này \(String(format: "%.1f", mo.loadKwh ?? 0)) kWh")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(CyberPal.softText)
-                                        .lineLimit(1)
-                                }
-                                Text("Biến tần \(HubFormat.watts(loadW)) · \(Int(round(m.tempC ?? 0)))°C")
-                                    .font(.system(size: 9.5, weight: .medium))
-                                    .foregroundStyle(CyberPal.softText.opacity(0.88))
-                                    .lineLimit(1)
-                            }
-
-                            // Card 4: ĐIỆN EVN
-                            CyberStatCard(accent: CyberPal.red, title: "// ĐIỆN EVN") {
-                                Text(HubFormat.vnd(mo?.gridVndWithVat ?? 0))
-                                    .font(.system(size: 22, weight: .black, design: .rounded).monospacedDigit())
-                                    .foregroundStyle(CyberPal.red)
-                                    .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.red.opacity(0.45), radius: 8)
+                    // Card 2: PIN LƯU TRỮ
+                    let bh = d.batteryHealth
+                    let bhAccent: Color = (bh?.status == "alert") ? CyberPal.red : ((bh?.status == "warn") ? CyberPal.yellow : CyberPal.green)
+                    CyberStatCard(accent: bhAccent, title: "// PIN LƯU TRỮ") {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("\(Int(round(soc)))%")
+                                .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
+                                .foregroundStyle(CyberPal.green)
+                                .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.green.opacity(0.45), radius: 8)
+                            if let v = bh?.currentVolt, let cellV = bh?.avgCellVolt {
+                                Text("\(String(format: "%.2fV", v)) (\(String(format: "%.2fV", cellV)))")
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(CyberPal.cyan)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
-                                Text("Bậc \(mo?.gridTier ?? 1)")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(CyberPal.muted)
-                                HStack(spacing: 3) {
-                                    Text("Cầu dao:")
-                                        .foregroundStyle(CyberPal.softText)
-                                    Text(gridOnline ? "ĐANG BẬT" : "ĐANG TẮT")
-                                        .fontWeight(.bold)
-                                        .foregroundStyle(gridOnline ? CyberPal.cyan : CyberPal.red)
-                                }
-                                .font(.system(size: 10.5))
+                            }
+                        }
+                        if let bh, let lbl = bh.label, !lbl.isEmpty {
+                            Text("● \(lbl)\(bh.sohPercent != nil ? " · SOH ~\(bh.sohPercent!)%" : "")")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(bhAccent)
                                 .lineLimit(1)
-                                if let mo {
-                                    Text("Tháng \(String(format: "%.1f", mo.gridKwh ?? 0)) kWh (Deye \(String(format: "%.1f", mo.gridDeyeKwh ?? 0)) + Bám \(String(format: "%.1f", mo.gridTrickleKwh ?? 0)))")
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(CyberPal.softText.opacity(0.88))
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
+                                .minimumScaleFactor(0.8)
                         }
-
-                            Spacer(minLength: 6)
-
-                            // 5. Footer Telemetry
-                            HStack {
-                                Text("LOGGER \(hw?.loggerSn ?? "—") · SN \(hw?.inverterSn ?? "—")")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(CyberPal.muted)
-                                Spacer()
-                                Text("5.2 kWp")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(CyberPal.muted)
+                        Text("Nhiệt độ pin \(String(format: "%.1f°C", m.batteryTempC ?? 0))")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CyberPal.muted)
+                        if let ov {
+                            HStack(spacing: 3) {
+                                Text("Xả tối (\(ov.startTime ?? "--:--")):")
+                                    .foregroundStyle(CyberPal.softText)
+                                Text(String(format: "%.2f kWh", ov.dischargedKwh ?? 0))
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(CyberPal.magenta)
                             }
-                            .padding(.bottom, 10)
+                            .font(.system(size: 10.5))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+
+                            Text("Pin \(Int(ov.startSoc ?? 100))% → \(Int(ov.endSoc ?? soc))% (−\(Int(ov.socDrop ?? 0))%)")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(CyberPal.softText.opacity(0.88))
+                                .lineLimit(1)
+                        } else {
+                            Text("Trạng thái: \(isCharging ? "Đang sạc" : (isDischarging ? "Đang xả" : "Chờ"))")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(CyberPal.softText)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 18)
-                        .frame(minHeight: geo.size.height, alignment: .top)
                     }
-                    .refreshable {
-                        await store.refreshAll()
+
+                    // Card 3: TẢI NHÀ
+                    CyberStatCard(accent: CyberPal.orange, title: "// TẢI NHÀ") {
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(String(format: "%.1f", m.dailyLoadKwh ?? 0))
+                                .font(.system(size: 26, weight: .black, design: .rounded).monospacedDigit())
+                                .foregroundStyle(CyberPal.orange)
+                                .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.orange.opacity(0.45), radius: 8)
+                            Text("kWh")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundStyle(CyberPal.orange.opacity(0.9))
+                        }
+                        Text("Hôm nay")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CyberPal.muted)
+                        if let mo {
+                            Text("Tháng này \(String(format: "%.1f", mo.loadKwh ?? 0)) kWh")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(CyberPal.softText)
+                                .lineLimit(1)
+                        }
+                        Text("Biến tần \(HubFormat.watts(loadW)) · \(Int(round(m.tempC ?? 0)))°C")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(CyberPal.softText.opacity(0.88))
+                            .lineLimit(1)
                     }
-                }
-            } else {
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .tint(CyberPal.cyan)
-                        .scaleEffect(1.2)
-                    Text("// SYNCING DEYE 6KW TELEMETRY...")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(CyberPal.yellow)
+
+                    // Card 4: ĐIỆN EVN
+                    CyberStatCard(accent: CyberPal.red, title: "// ĐIỆN EVN") {
+                        Text(HubFormat.vnd(mo?.gridVndWithVat ?? 0))
+                            .font(.system(size: 22, weight: .black, design: .rounded).monospacedDigit())
+                            .foregroundStyle(CyberPal.red)
+                            .shadow(color: activeTheme.isLightBackdrop ? .clear : CyberPal.red.opacity(0.45), radius: 8)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text("Bậc \(mo?.gridTier ?? 1)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CyberPal.muted)
+                        HStack(spacing: 3) {
+                            Text("Cầu dao:")
+                                .foregroundStyle(CyberPal.softText)
+                            Text(gridOnline ? "ĐANG BẬT" : "ĐANG TẮT")
+                                .fontWeight(.bold)
+                                .foregroundStyle(gridOnline ? CyberPal.cyan : CyberPal.red)
+                        }
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
+                        if let mo {
+                            Text("Tháng \(String(format: "%.1f", mo.gridKwh ?? 0)) kWh (Deye \(String(format: "%.1f", mo.gridDeyeKwh ?? 0)) + Bám \(String(format: "%.1f", mo.gridTrickleKwh ?? 0)))")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(CyberPal.softText.opacity(0.88))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
             }
+        } else {
+            PlaceholderCard(text: "// ĐANG ĐỌC DỮ LIỆU SOLAR DEYE 6KW...")
+        }
+    }
+}
 
-            // Subtle CRT Scanline Overlay
+// MARK: - Main Solar View (kept for standalone navigation if ever needed)
+struct SolarView: View {
+    @EnvironmentObject private var store: HubStore
+
+    var body: some View {
+        ZStack {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    SolarDashboardCluster()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 18)
+                .padding(.bottom, 20)
+            }
+            .refreshable {
+                await store.fetchDeye(force: true)
+            }
+
             CyberScanlineOverlay()
                 .allowsHitTesting(false)
         }

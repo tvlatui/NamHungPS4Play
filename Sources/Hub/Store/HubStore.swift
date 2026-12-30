@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit
 
 enum HubTab: Int, CaseIterable, Identifiable {
-    case overview = 0
+    case cinema = 0
     case camera = 1
-    case solar = 2
+    case overview = 2
     case ps4 = 3
     case utilities = 4
 
@@ -13,9 +13,9 @@ enum HubTab: Int, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .overview: return "Tổng quan"
+        case .cinema: return "Rạp Phim"
         case .camera: return "Camera"
-        case .solar: return "Solar"
+        case .overview: return "Tổng quan"
         case .ps4: return "PS4"
         case .utilities: return "Tiện ích"
         }
@@ -23,9 +23,9 @@ enum HubTab: Int, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .overview: return "house.fill"
+        case .cinema: return "play.tv.fill"
         case .camera: return "video.fill"
-        case .solar: return "sun.max.fill"
+        case .overview: return "house.fill"
         case .ps4: return "gamecontroller.fill"
         case .utilities: return "square.grid.2x2.fill"
         }
@@ -56,7 +56,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 
 @MainActor
 final class HubStore: ObservableObject {
-    @Published var selectedTab: HubTab = .solar {
+    @Published var selectedTab: HubTab = .overview {
         didSet {
             if oldValue != selectedTab, !requiresPin {
                 Task { await loadForTab(selectedTab, force: false) }
@@ -192,13 +192,13 @@ final class HubStore: ObservableObject {
                 await loadForTab(selectedTab, force: false)
                 Task {
                     if selectedTab != .overview {
+                        await fetchDeye(force: false)
                         await fetchLights()
                         await fetchMetrics()
                         await fetchWeather()
                         await fetchAntigravityQuota()
                     }
                     if selectedTab != .camera { await fetchFrigate() }
-                    if selectedTab != .solar { await fetchDeye(force: false) }
                     await fetchApps()
                 }
             }
@@ -231,8 +231,16 @@ final class HubStore: ObservableObject {
 
     func loadForTab(_ tab: HubTab, force: Bool) async {
         switch tab {
+        case .cinema:
+            break
+        case .camera:
+            await withTaskGroup(of: Void.self) { g in
+                g.addTask { await self.fetchFrigate() }
+                g.addTask { await self.fetchFrigateStats() }
+            }
         case .overview:
             await withTaskGroup(of: Void.self) { g in
+                g.addTask { await self.fetchDeye(force: force) }
                 g.addTask { await self.fetchLights() }
                 g.addTask { await self.fetchMetrics() }
                 g.addTask { await self.fetchAntigravityQuota(force: force) }
@@ -240,13 +248,6 @@ final class HubStore: ObservableObject {
                     g.addTask { await self.fetchWeather() }
                 }
             }
-        case .camera:
-            await withTaskGroup(of: Void.self) { g in
-                g.addTask { await self.fetchFrigate() }
-                g.addTask { await self.fetchFrigateStats() }
-            }
-        case .solar:
-            await fetchDeye(force: force)
         case .ps4:
             break
         case .utilities:
@@ -267,14 +268,15 @@ final class HubStore: ObservableObject {
                 if Task.isCancelled || requiresPin { continue }
                 tick += 1
                 switch selectedTab {
+                case .cinema:
+                    break
+                case .camera:
+                    if tick % 3 == 0 { await fetchFrigate() }
                 case .overview:
                     await fetchMetrics()
                     if tick % 2 == 0 { await fetchLights() }
-                    if tick % 12 == 0 { await fetchAntigravityQuota(force: false) }
-                case .solar:
                     if tick % 3 == 0 { await fetchDeye(force: false) }
-                case .camera:
-                    if tick % 3 == 0 { await fetchFrigate() }
+                    if tick % 12 == 0 { await fetchAntigravityQuota(force: false) }
                 case .ps4:
                     break
                 case .utilities:

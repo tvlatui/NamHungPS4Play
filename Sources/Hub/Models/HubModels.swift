@@ -462,9 +462,10 @@ struct KhoNightAlarmResponse: Codable {
     let flashing: Bool?
 }
 
-// MARK: - Antigravity Account Quota (Gemini & Claude)
+// MARK: - Gemini Account Quota
 struct AntigravityQuotaResponse: Codable {
     let ok: Bool?
+    let account: String?
     let updatedAt: String?
     let updatedAtMs: Double?
     let stale: Bool?

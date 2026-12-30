@@ -32,7 +32,10 @@ struct OverviewView: View {
                     // 1b. Lunar New Year Countdown (UTC+7 Vietnam Astronomical New Moon)
                     TetCountdownCard()
 
-                    // 1c. Antigravity Account Quota (Gemini & Claude)
+                    // 1c. Solar Deye 6kW Cluster (2-Sloped Roof Diagram + 4 Stat Cards)
+                    SolarDashboardCluster()
+
+                    // 1d. Gemini Account Quota (5-Hour & Weekly)
                     AntigravityQuotaSection(
                         quota: store.antigravityQuota,
                         isRefreshing: store.isRefreshingAgyQuota
@@ -153,6 +156,7 @@ struct OverviewView: View {
                 CyberScanlines(opacity: 0.10)
             }
             .refreshable {
+                await store.fetchDeye(force: true)
                 await store.fetchMetrics()
                 await store.fetchLights()
                 await store.fetchWeather(force: true)
@@ -868,7 +872,7 @@ struct TetCountdownCard: View {
     }
 }
 
-// MARK: - Antigravity Account Quota Section (Gemini & Claude)
+// MARK: - Gemini Quota Section (5-Hour & Weekly Only)
 struct AntigravityQuotaSection: View {
     let quota: AntigravityQuotaResponse?
     let isRefreshing: Bool
@@ -896,18 +900,23 @@ struct AntigravityQuotaSection: View {
         return "\(prefix)\(Self.clockFmt.string(from: d))"
     }
 
+    private var geminiGroup: AntigravityQuotaGroup? {
+        guard let groups = quota?.groups, !groups.isEmpty else { return nil }
+        return groups.first(where: { $0.id.lowercased().contains("gemini") }) ?? groups.first
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Rectangle()
-                    .fill(CyberTheme.magenta)
+                    .fill(CyberTheme.cyan)
                     .frame(width: 3, height: 13)
-                    .shadow(color: CyberTheme.magenta, radius: 4)
+                    .shadow(color: CyberTheme.cyan, radius: 4)
 
-                Text("// QUOTA ANTIGRAVITY")
+                Text("// QUOTA GEMINI")
                     .font(.system(size: 11, weight: .black, design: .monospaced))
                     .tracking(0.8)
-                    .foregroundStyle(CyberTheme.magenta)
+                    .foregroundStyle(CyberTheme.cyan)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -923,37 +932,49 @@ struct AntigravityQuotaSection: View {
                         if isRefreshing {
                             ProgressView()
                                 .controlSize(.mini)
-                                .tint(CyberTheme.magenta)
+                                .tint(CyberTheme.cyan)
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(CyberTheme.magenta)
+                                .foregroundStyle(CyberTheme.cyan)
                         }
                     }
                     .frame(width: 28, height: 24)
                     .background(CyberChamferShape(cut: 6).fill(CyberTheme.cardBg.opacity(0.9)))
-                    .overlay(CyberChamferShape(cut: 6).stroke(CyberTheme.magenta.opacity(0.65), lineWidth: 1))
+                    .overlay(CyberChamferShape(cut: 6).stroke(CyberTheme.cyan.opacity(0.65), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(isRefreshing)
-                .accessibilityLabel("Làm mới Quota Antigravity")
+                .accessibilityLabel("Làm mới Quota Gemini")
             }
 
-            if let groups = quota?.groups, !groups.isEmpty {
+            if let group = geminiGroup {
                 LazyVGrid(columns: twoColumns, spacing: 10) {
-                    ForEach(groups) { group in
-                        AntigravityGroupTile(group: group)
-                    }
+                    GeminiQuotaBucketTile(
+                        title: "GEMINI · 5 GIỜ",
+                        icon: "clock.fill",
+                        bucket: group.fiveHour,
+                        defaultAccent: CyberTheme.cyan
+                    )
+                    GeminiQuotaBucketTile(
+                        title: "GEMINI · TUẦN",
+                        icon: "calendar",
+                        bucket: group.weekly,
+                        defaultAccent: CyberTheme.yellow
+                    )
                 }
             } else {
-                PlaceholderCard(text: "// ĐANG ĐỌC QUOTA ANTIGRAVITY (GEMINI & CLAUDE)...")
+                PlaceholderCard(text: "// ĐANG ĐỌC QUOTA GEMINI...")
             }
         }
     }
 }
 
-private struct AntigravityGroupTile: View {
-    let group: AntigravityQuotaGroup
+private struct GeminiQuotaBucketTile: View {
+    let title: String
+    let icon: String
+    let bucket: AntigravityQuotaBucket?
+    let defaultAccent: Color
 
     private static let vnTimeZone = TimeZone(identifier: "Asia/Ho_Chi_Minh") ?? .current
 
@@ -973,98 +994,54 @@ private struct AntigravityGroupTile: View {
         return f
     }()
 
-    private var isGemini: Bool {
-        group.id.lowercased().contains("gemini")
-    }
-
-    private var accent: Color {
-        isGemini ? CyberTheme.cyan : CyberTheme.magenta
-    }
-
-    private var iconName: String {
-        isGemini ? "sparkles" : "brain.head.profile"
-    }
-
-    private var healthColor: Color {
-        let h5 = group.fiveHour?.remainingPercent ?? ((group.fiveHour?.remainingFraction ?? 1) * 100)
-        let wk = group.weekly?.remainingPercent ?? ((group.weekly?.remainingFraction ?? 1) * 100)
-        let minPct = min(h5, wk)
-        if minPct <= 15 { return CyberTheme.red }
-        if minPct <= 35 { return CyberTheme.yellow }
-        return CyberTheme.green
-    }
-
     var body: some View {
-        CyberPanelCard(accent: accent, cut: 13, paddingH: 12, paddingV: 11) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(accent)
-                    Text(group.shortName ?? group.id.uppercased())
-                        .font(.system(size: 13.5, weight: .black, design: .rounded))
-                        .foregroundStyle(CyberTheme.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Circle()
-                        .fill(healthColor)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: healthColor, radius: 4)
-                }
-
-                if let ms = group.modelsSummary, !ms.isEmpty {
-                    Text(ms)
-                        .font(.system(size: 8.8, weight: .medium, design: .monospaced))
-                        .foregroundStyle(CyberTheme.muted)
-                        .lineLimit(1)
-                }
-
-                bucketMeter(label: "5 GIỜ", bucket: group.fiveHour)
-                bucketMeter(label: "TUẦN", bucket: group.weekly)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func bucketMeter(label: String, bucket: AntigravityQuotaBucket?) -> some View {
         let pct = max(0.0, min(100.0, bucket?.remainingPercent ?? ((bucket?.remainingFraction ?? 0.0) * 100.0)))
         let frac = max(0.0, min(1.0, bucket?.remainingFraction ?? (pct / 100.0)))
-        let meterColor: Color = pct <= 15 ? CyberTheme.red : (pct <= 35 ? CyberTheme.yellow : accent)
+        let meterColor: Color = pct <= 15 ? CyberTheme.red : (pct <= 35 ? CyberTheme.yellow : defaultAccent)
 
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(label)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(CyberTheme.softText.opacity(0.9))
-                Spacer()
-                Text("\(Int(round(pct)))%")
-                    .font(.system(size: 13, weight: .black, design: .rounded).monospacedDigit())
-                    .foregroundStyle(meterColor)
-                    .shadow(color: meterColor.opacity(0.45), radius: 5)
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .fill(CyberTheme.cardBorder)
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [meterColor.opacity(0.75), meterColor],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(width: max(pct > 0 ? 4 : 0, geo.size.width * frac))
-                        .shadow(color: meterColor.opacity(0.5), radius: 3)
+        CyberPanelCard(accent: meterColor, cut: 13, paddingH: 12, paddingV: 11) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(meterColor)
+                    Text(title)
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .foregroundStyle(CyberTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Circle()
+                        .fill(pct <= 15 ? CyberTheme.red : (pct <= 35 ? CyberTheme.yellow : CyberTheme.green))
+                        .frame(width: 7, height: 7)
                 }
-            }
-            .frame(height: 5)
 
-            Text(resetText(for: bucket, pct: pct))
-                .font(.system(size: 8.8, weight: .medium, design: .monospaced).monospacedDigit())
-                .foregroundStyle(CyberTheme.muted)
-                .lineLimit(1)
+                Text("\(Int(round(pct)))%")
+                    .font(.system(size: 24, weight: .black, design: .rounded).monospacedDigit())
+                    .foregroundStyle(meterColor)
+                    .shadow(color: AppThemeManager.current.isLightBackdrop ? .clear : meterColor.opacity(0.45), radius: 5)
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(CyberTheme.cardBorder)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [meterColor.opacity(0.75), meterColor],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(pct > 0 ? 4 : 0, geo.size.width * frac))
+                    }
+                }
+                .frame(height: 6)
+
+                Text(resetText(for: bucket, pct: pct))
+                    .font(.system(size: 9.2, weight: .medium, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(CyberTheme.muted)
+                    .lineLimit(1)
+            }
         }
     }
 

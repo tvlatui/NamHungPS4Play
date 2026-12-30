@@ -117,18 +117,6 @@ struct UtilitiesView: View {
 
                             LazyVGrid(columns: twoColumns, spacing: 10) {
                                 NavigationLink {
-                                    CinemaView()
-                                } label: {
-                                    utilityCompactTile(
-                                        icon: "play.tv.fill",
-                                        accent: CyberTheme.red,
-                                        title: "Rạp Phim",
-                                        subtitle: "Phim 4K · Không QC"
-                                    )
-                                }
-                                .buttonStyle(.plain)
-
-                                NavigationLink {
                                     AdGuardView()
                                 } label: {
                                     utilityCompactTile(

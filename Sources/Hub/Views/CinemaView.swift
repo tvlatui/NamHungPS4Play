@@ -48,6 +48,12 @@ struct CinemaMovieItem: Codable, Identifiable, Hashable {
     let is4K: Bool?
 }
 
+struct CinemaEpisodeProgress: Codable, Hashable {
+    let positionSec: Double?
+    let durationSec: Double?
+    let updatedAt: Double?
+}
+
 struct CinemaHistoryItem: Codable, Identifiable, Hashable {
     var id: String { "\(sourceId ?? "3d4k"):\(slug)" }
     let slug: String
@@ -60,7 +66,106 @@ struct CinemaHistoryItem: Codable, Identifiable, Hashable {
     let epLabel: String?
     let sv: String?
     let serverType: String?
+    let positionSec: Double?
+    let durationSec: Double?
+    let episodePositions: [String: CinemaEpisodeProgress]?
     let updatedAt: Double?
+}
+
+// MARK: - Local Watch Progress Cache (Instant Resume + Synced with Server History)
+
+enum CinemaProgressStore {
+    private static let key = "nh_cinema_ep_progress_v1"
+
+    struct Entry: Codable {
+        let positionSec: Double
+        let durationSec: Double
+        let updatedAt: Double
+    }
+
+    private static func makeKey(sourceId: String, slug: String, ep: String) -> String {
+        "\(sourceId)|\(slug)|\(ep)"
+    }
+
+    private static func readAll() -> [String: Entry] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func save(sourceId: String, slug: String, ep: String, position: Double, duration: Double) {
+        guard !slug.isEmpty, !ep.isEmpty, position >= 1 else { return }
+        var map = readAll()
+        let k = makeKey(sourceId: sourceId, slug: slug, ep: ep)
+        map[k] = Entry(
+            positionSec: max(0, position),
+            durationSec: max(0, duration),
+            updatedAt: Date().timeIntervalSince1970 * 1000.0
+        )
+        if map.count > 260 {
+            let sortedKeys = map.keys.sorted { (map[$0]?.updatedAt ?? 0) > (map[$1]?.updatedAt ?? 0) }
+            for dropKey in sortedKeys.dropFirst(220) {
+                map.removeValue(forKey: dropKey)
+            }
+        }
+        if let encoded = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(encoded, forKey: key)
+        }
+    }
+
+    static func load(sourceId: String, slug: String, ep: String) -> Entry? {
+        guard !slug.isEmpty, !ep.isEmpty else { return nil }
+        return readAll()[makeKey(sourceId: sourceId, slug: slug, ep: ep)]
+    }
+
+    static func bestResumeSeconds(
+        sourceId: String,
+        slug: String,
+        ep: String,
+        serverEpisodes: [String: CinemaEpisodeProgress]? = nil,
+        fallbackPos: Double? = nil,
+        fallbackDur: Double? = nil
+    ) -> Double {
+        let local = load(sourceId: sourceId, slug: slug, ep: ep)
+        let srv = serverEpisodes?[ep]
+        var bestPos: Double = 0
+        var bestDur: Double = 0
+        var bestTs: Double = -1
+
+        if let local, local.positionSec >= 5 {
+            bestPos = local.positionSec
+            bestDur = local.durationSec
+            bestTs = local.updatedAt
+        }
+        if let srv, let pos = srv.positionSec, pos >= 5 {
+            let ts = srv.updatedAt ?? 0
+            if ts >= bestTs || bestPos < 5 {
+                bestPos = pos
+                bestDur = srv.durationSec ?? bestDur
+                bestTs = ts
+            }
+        }
+        if bestPos < 5, let fb = fallbackPos, fb >= 5 {
+            bestPos = fb
+            bestDur = fallbackDur ?? bestDur
+        }
+        guard bestPos >= 5 else { return 0 }
+        if bestDur > 60 && bestPos >= bestDur - 15 {
+            return 0
+        }
+        return bestPos
+    }
+}
+
+private func formatCinemaClock(_ seconds: Double) -> String {
+    let total = max(0, Int(seconds.rounded()))
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+    return String(format: "%02d:%02d", m, s)
 }
 
 struct CinemaHomeResponse: Codable {
@@ -173,6 +278,9 @@ struct CinemaLaunchTarget: Identifiable, Hashable {
     let poster: String?
     let initialEp: String?
     let initialServerType: String?
+    let initialPositionSec: Double?
+    let initialDurationSec: Double?
+    let episodePositions: [String: CinemaEpisodeProgress]?
     let directStreamURL: String?
     let directStreamType: String?
 
@@ -185,6 +293,9 @@ struct CinemaLaunchTarget: Identifiable, Hashable {
         poster: String? = nil,
         initialEp: String? = nil,
         initialServerType: String? = nil,
+        initialPositionSec: Double? = nil,
+        initialDurationSec: Double? = nil,
+        episodePositions: [String: CinemaEpisodeProgress]? = nil,
         directStreamURL: String? = nil,
         directStreamType: String? = nil
     ) {
@@ -196,6 +307,9 @@ struct CinemaLaunchTarget: Identifiable, Hashable {
         self.poster = poster
         self.initialEp = initialEp
         self.initialServerType = initialServerType
+        self.initialPositionSec = initialPositionSec
+        self.initialDurationSec = initialDurationSec
+        self.episodePositions = episodePositions
         self.directStreamURL = directStreamURL
         self.directStreamType = directStreamType
     }
@@ -225,6 +339,7 @@ private func shortCinemaSourceTag(_ rawName: String?, fallbackId: String? = nil)
 // MARK: - Main Cinema Browse Screen (Netflix Style)
 
 struct CinemaView: View {
+    var showBackButton: Bool = false
     @EnvironmentObject private var store: HubStore
     @Environment(\.dismiss) private var dismiss
 
@@ -348,21 +463,23 @@ struct CinemaView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Button {
-                dismiss()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                    Text("LUI")
+            if showBackButton {
+                Button {
+                    dismiss()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("LUI")
+                    }
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(CyberTheme.cyan)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(CyberChamferShape(cut: 7).fill(CyberTheme.cardBg))
+                    .overlay(CyberChamferShape(cut: 7).stroke(CyberTheme.cardBorder, lineWidth: 1))
                 }
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(CyberTheme.cyan)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(CyberChamferShape(cut: 7).fill(CyberTheme.cardBg))
-                .overlay(CyberChamferShape(cut: 7).stroke(CyberTheme.cardBorder, lineWidth: 1))
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("// HUNG.NEXUS · RẠP PHIM")
@@ -776,7 +893,10 @@ struct CinemaView: View {
                                 title: item.title,
                                 poster: item.poster,
                                 initialEp: item.ep,
-                                initialServerType: item.serverType
+                                initialServerType: item.serverType,
+                                initialPositionSec: item.positionSec,
+                                initialDurationSec: item.durationSec,
+                                episodePositions: item.episodePositions
                             ))
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
@@ -818,9 +938,19 @@ struct CinemaView: View {
                                     .padding(6)
 
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(item.epLabel?.isEmpty == false ? (item.epLabel ?? item.ep) : item.ep)
-                                            .font(.system(size: 10, weight: .black, design: .rounded))
+                                        let targetSrc = item.sourceId ?? activeSourceId
+                                        let localEntry = CinemaProgressStore.load(sourceId: targetSrc, slug: item.slug, ep: item.ep)
+                                        let savedPos = max(localEntry?.positionSec ?? 0, item.positionSec ?? 0)
+                                        let savedDur = max(localEntry?.durationSec ?? 0, item.durationSec ?? 0)
+                                        let progressFrac: CGFloat = (savedPos > 0 && savedDur > 10)
+                                            ? CGFloat(min(1.0, max(0.05, savedPos / savedDur)))
+                                            : 0.12
+                                        let epText = item.epLabel?.isEmpty == false ? (item.epLabel ?? item.ep) : item.ep
+
+                                        Text(savedPos >= 5 ? "\(epText) · \(formatCinemaClock(savedPos))" : epText)
+                                            .font(.system(size: 9.5, weight: .black, design: .rounded).monospacedDigit())
                                             .foregroundStyle(Color.white)
+                                            .lineLimit(1)
                                             .padding(.horizontal, 7)
                                             .padding(.vertical, 3)
                                             .background(Capsule().fill(CyberTheme.red))
@@ -828,7 +958,7 @@ struct CinemaView: View {
                                         GeometryReader { geo in
                                             ZStack(alignment: .leading) {
                                                 Capsule().fill(Color.white.opacity(0.28))
-                                                Capsule().fill(CyberTheme.red).frame(width: geo.size.width * 0.62)
+                                                Capsule().fill(CyberTheme.red).frame(width: geo.size.width * progressFrac)
                                             }
                                         }
                                         .frame(height: 3)
@@ -1313,7 +1443,10 @@ struct CinemaView: View {
             title: itemTitleClean(movie.title),
             poster: movie.poster,
             initialEp: saved?.ep,
-            initialServerType: saved?.serverType
+            initialServerType: saved?.serverType,
+            initialPositionSec: saved?.positionSec,
+            initialDurationSec: saved?.durationSec,
+            episodePositions: saved?.episodePositions
         ))
     }
 
@@ -1680,6 +1813,7 @@ struct CinemaDetailPlayerView: View {
     @State private var videoDurationSeconds: Double = 0
     @State private var seekNonce: UUID = UUID()
     @State private var seekDeltaSeconds: Double = 0
+    @State private var seekTargetSeconds: Double? = nil
     @State private var isFastForwarding: Bool = false
     @State private var isLoadingStream: Bool = false
     @State private var streamError: String? = nil
@@ -1689,6 +1823,24 @@ struct CinemaDetailPlayerView: View {
     @State private var showFullSynopsis: Bool = false
     @State private var sortAscending: Bool = false
     @State private var selectedChunkIndex: Int = 0
+
+    // Screen Lock (top-right corner)
+    @State private var isScreenLocked: Bool = false
+    @State private var showUnlockChip: Bool = false
+    @State private var unlockHideTask: Task<Void, Never>? = nil
+
+    // Horizontal Velocity Swipe-to-Seek & Bottom Progress Scrubbing
+    @State private var isSwipeSeeking: Bool = false
+    @State private var swipeStartSeconds: Double = 0
+    @State private var swipeDeltaSeconds: Double = 0
+    @State private var isScrubbingBar: Bool = false
+    @State private var scrubTargetSeconds: Double = 0
+
+    // Watch Timestamp Persistence
+    @State private var serverEpisodePositions: [String: CinemaEpisodeProgress] = [:]
+    @State private var lastServerSaveTime: Double = 0
+    @State private var lastServerSaveDate: Date = .distantPast
+    @State private var lastLocalSaveTime: Double = 0
 
     @State private var reconnectToast: String? = nil
     @State private var lastAutoRecoverDate: Date = .distantPast
@@ -1796,9 +1948,23 @@ struct CinemaDetailPlayerView: View {
         return shortCinemaSourceTag(nil, fallbackId: effectiveSourceId)
     }
 
+    private var clampedSwipeTargetSeconds: Double {
+        let raw = swipeStartSeconds + swipeDeltaSeconds
+        if videoDurationSeconds > 2 {
+            return min(max(0, raw), max(0, videoDurationSeconds - 1))
+        }
+        return max(0, raw)
+    }
+
+    private var displayedSeconds: Double {
+        if isScrubbingBar { return scrubTargetSeconds }
+        if isSwipeSeeking { return clampedSwipeTargetSeconds }
+        return lastPlaybackSeconds
+    }
+
     private var progressRatio: Double {
         guard videoDurationSeconds > 1 else { return 0 }
-        return min(max(lastPlaybackSeconds / videoDurationSeconds, 0), 1)
+        return min(max(displayedSeconds / videoDurationSeconds, 0), 1)
     }
 
     private var activeBtnInk: Color {
@@ -1822,14 +1988,10 @@ struct CinemaDetailPlayerView: View {
                     resumeSeconds: resumeAtSeconds,
                     seekNonce: seekNonce,
                     seekDeltaSeconds: seekDeltaSeconds,
+                    seekTargetSeconds: seekTargetSeconds,
                     isFastForwarding: isFastForwarding,
                     onPlaybackTime: { secs, dur in
-                        if secs > 0.5 {
-                            lastPlaybackSeconds = secs
-                        }
-                        if dur > 1 {
-                            videoDurationSeconds = dur
-                        }
+                        handlePlaybackTimeUpdate(secs: secs, dur: dur)
                     },
                     onAutoRecover: { secs in
                         handleAutoRecover(at: secs)
@@ -1844,18 +2006,25 @@ struct CinemaDetailPlayerView: View {
                 .ignoresSafeArea()
             }
 
-            // 1b. Protective Touch Overlay (Blocks direct WKWebView taps; handles YouTube gestures cleanly)
+            // 1b. Protective Touch Overlay (Velocity Horizontal Swipe Seek, Double-Tap ±10s, 2.0x Hold, Lock-Safe)
             if embedURL != nil && !isLoadingStream && !isLoadingDetail && streamError == nil {
                 CinemaTouchGestureOverlay(
+                    isLocked: isScreenLocked,
                     onSingleTap: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showTopHUD.toggle()
+                        if isScreenLocked {
+                            revealUnlockChipTemporarily()
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showTopHUD.toggle()
+                            }
                         }
                     },
                     onDoubleTapSeek: { delta in
+                        guard !isScreenLocked else { return }
                         handleDoubleTapSeek(delta: delta)
                     },
                     onFastForwardChanged: { active in
+                        guard !isScreenLocked || !active else { return }
                         if active != isFastForwarding {
                             if active {
                                 store.hapticImpact(.medium)
@@ -1864,13 +2033,76 @@ struct CinemaDetailPlayerView: View {
                                 isFastForwarding = active
                             }
                         }
+                    },
+                    onSwipeSeekBegan: {
+                        guard !isScreenLocked else { return }
+                        isFastForwarding = false
+                        swipeStartSeconds = lastPlaybackSeconds
+                        swipeDeltaSeconds = 0
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            isSwipeSeeking = true
+                        }
+                        store.hapticImpact(.light)
+                    },
+                    onSwipeSeekDelta: { deltaStep in
+                        guard !isScreenLocked, isSwipeSeeking else { return }
+                        let nextDelta = swipeDeltaSeconds + deltaStep
+                        if videoDurationSeconds > 2 {
+                            let minDelta = -swipeStartSeconds
+                            let maxDelta = max(0, videoDurationSeconds - 1 - swipeStartSeconds)
+                            swipeDeltaSeconds = min(max(nextDelta, minDelta), maxDelta)
+                        } else {
+                            swipeDeltaSeconds = max(-swipeStartSeconds, nextDelta)
+                        }
+                    },
+                    onSwipeSeekEnded: { committed in
+                        guard isSwipeSeeking else { return }
+                        let finalTarget = clampedSwipeTargetSeconds
+                        let movedEnough = abs(finalTarget - swipeStartSeconds) >= 0.8
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isSwipeSeeking = false
+                        }
+                        if committed && !isScreenLocked && movedEnough {
+                            commitSeekTo(finalTarget)
+                            store.hapticImpact(.light)
+                        }
                     }
                 )
                 .ignoresSafeArea()
             }
 
-            // 1c. Gesture Feedback Badges (2.0x Hold-Right Pill + Double-Tap ±10s Ripple)
-            if isFastForwarding {
+            // 1c. Gesture Feedback Badges (Swipe/Scrub Live Time Pill + 2.0x Hold-Right + Double-Tap ±10s)
+            if (isSwipeSeeking || isScrubbingBar) && !isScreenLocked {
+                let previewSec = isScrubbingBar ? scrubTargetSeconds : clampedSwipeTargetSeconds
+                let deltaSec = isScrubbingBar ? (scrubTargetSeconds - lastPlaybackSeconds) : (clampedSwipeTargetSeconds - swipeStartSeconds)
+                let isForward = deltaSec >= 0
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isForward ? "forward.fill" : "backward.fill")
+                            .font(.system(size: 16, weight: .black))
+                            .foregroundStyle(Color.yellow)
+                        Text(formatClock(previewSec))
+                            .font(.system(size: 24, weight: .black, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(Color.white)
+                        if videoDurationSeconds > 1 {
+                            Text("/ \(formatClock(videoDurationSeconds))")
+                                .font(.system(size: 14, weight: .bold, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(Color.white.opacity(0.74))
+                        }
+                    }
+                    Text("\(isForward ? "+" : "-")\(formatClock(abs(deltaSec)))")
+                        .font(.system(size: 12.5, weight: .black, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(isForward ? Color.yellow : CyberTheme.cyan)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.76)))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.24), lineWidth: 1))
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
+
+            if isFastForwarding && !isScreenLocked {
                 VStack {
                     HStack(spacing: 6) {
                         Image(systemName: "forward.fill")
@@ -1890,7 +2122,7 @@ struct CinemaDetailPlayerView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
-            if let side = seekOverlaySide, seekOverlayAccumulated != 0 {
+            if let side = seekOverlaySide, seekOverlayAccumulated != 0, !isScreenLocked, !isSwipeSeeking {
                 HStack {
                     if side == .right { Spacer() }
                     VStack(spacing: 5) {
@@ -1992,9 +2224,14 @@ struct CinemaDetailPlayerView: View {
                 .transition(.opacity)
             }
 
-            // 4. Compact Floating Top HUD Bar (never blocks center/bottom controls)
+            // 4. Compact Floating Top HUD Bar (with Top-Right Screen Lock Button)
             VStack(spacing: 6) {
-                if showTopHUD {
+                if isScreenLocked {
+                    if showUnlockChip {
+                        lockedTopRightChip
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    }
+                } else if showTopHUD {
                     expandedTopHUD
                     if effectiveSources.count > 1 || sortedServers.count > 1 {
                         quickServerAndSourceStrip
@@ -2007,7 +2244,7 @@ struct CinemaDetailPlayerView: View {
             .padding(.horizontal, 14)
             .padding(.top, 8)
 
-            // 4b. Full-Screen-Width Bottom Progress Ruler & Tap Time Capsule
+            // 4b. Full-Screen-Width Bottom Progress Ruler & Scrubbable Timeline
             if embedURL != nil && streamError == nil {
                 VStack(spacing: 0) {
                     Spacer()
@@ -2017,7 +2254,7 @@ struct CinemaDetailPlayerView: View {
             }
 
             // 5. Slide-Over Right Drawer (Episodes, Sources/Servers, Synopsis)
-            if showDrawer {
+            if showDrawer && !isScreenLocked {
                 HStack(spacing: 0) {
                     Color.black.opacity(0.42)
                         .ignoresSafeArea()
@@ -2042,8 +2279,10 @@ struct CinemaDetailPlayerView: View {
             AppOrientationDelegate.lockLandscape()
         }
         .onDisappear {
+            flushCurrentWatchProgress(syncServer: true)
             seekDebounceTask?.cancel()
             seekHideTask?.cancel()
+            unlockHideTask?.cancel()
             isFastForwarding = false
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -2056,9 +2295,10 @@ struct CinemaDetailPlayerView: View {
 
     private var expandedTopHUD: some View {
         HStack(spacing: 8) {
-            // Close -> dismisses & unlocks back to Portrait
+            // Close -> save timestamp, dismiss & unlock back to Portrait
             Button {
                 store.hapticImpact(.light)
+                flushCurrentWatchProgress(syncServer: true)
                 onClose()
             } label: {
                 HStack(spacing: 5) {
@@ -2195,6 +2435,43 @@ struct CinemaDetailPlayerView: View {
                     .overlay(Circle().stroke(Color.white.opacity(0.20), lineWidth: 1))
             }
             .buttonStyle(.plain)
+
+            // Top-Right Screen Lock Button
+            Button {
+                lockScreen()
+            } label: {
+                Image(systemName: "lock.open.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color.yellow)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.black.opacity(0.65)))
+                    .overlay(Circle().stroke(Color.yellow.opacity(0.55), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Khóa màn hình")
+        }
+    }
+
+    private var lockedTopRightChip: some View {
+        HStack {
+            Spacer()
+            Button {
+                unlockScreen()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 12.5, weight: .black))
+                    Text("MỞ KHÓA")
+                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                }
+                .foregroundStyle(Color.black)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.yellow))
+                .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.55), radius: 8)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -2202,6 +2479,7 @@ struct CinemaDetailPlayerView: View {
         HStack {
             Button {
                 store.hapticImpact(.light)
+                flushCurrentWatchProgress(syncServer: true)
                 onClose()
             } label: {
                 Image(systemName: "xmark")
@@ -2215,24 +2493,39 @@ struct CinemaDetailPlayerView: View {
 
             Spacer()
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showTopHUD = true
+            HStack(spacing: 7) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showTopHUD = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("Menu")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.black.opacity(0.45)))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10.5, weight: .bold))
-                    Text("Menu")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                .buttonStyle(.plain)
+
+                Button {
+                    lockScreen()
+                } label: {
+                    Image(systemName: "lock.open.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color.yellow)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(Color.black.opacity(0.55)))
+                        .overlay(Circle().stroke(Color.yellow.opacity(0.45), lineWidth: 0.9))
                 }
-                .foregroundStyle(Color.white.opacity(0.88))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color.black.opacity(0.45)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Khóa màn hình")
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -2302,14 +2595,15 @@ struct CinemaDetailPlayerView: View {
     }
 
     private var bottomScreenRulerTimeline: some View {
-        VStack(spacing: 0) {
-            if showTopHUD {
+        let canScrub = showTopHUD && !isScreenLocked && videoDurationSeconds > 1
+        return VStack(spacing: 0) {
+            if (showTopHUD || isSwipeSeeking || isScrubbingBar) && !isScreenLocked {
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(isFastForwarding ? Color.yellow : CyberTheme.red)
+                            .fill((isFastForwarding || isSwipeSeeking || isScrubbingBar) ? Color.yellow : CyberTheme.red)
                             .frame(width: 7, height: 7)
-                        Text(formatClock(lastPlaybackSeconds))
+                        Text(formatClock(displayedSeconds))
                             .font(.system(size: 12, weight: .black, design: .monospaced).monospacedDigit())
                             .foregroundStyle(Color.white)
                         if videoDurationSeconds > 1 {
@@ -2322,7 +2616,7 @@ struct CinemaDetailPlayerView: View {
                     Spacer(minLength: 8)
 
                     if videoDurationSeconds > 1 {
-                        let remaining = max(0, videoDurationSeconds - lastPlaybackSeconds)
+                        let remaining = max(0, videoDurationSeconds - displayedSeconds)
                         let pct = Int((progressRatio * 100).rounded())
                         HStack(spacing: 6) {
                             Text("Còn \(formatClock(remaining))")
@@ -2332,8 +2626,8 @@ struct CinemaDetailPlayerView: View {
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(Color.white.opacity(0.78))
                         }
-                    } else if lastPlaybackSeconds > 0.5 {
-                        Text("Đã phát \(formatClock(lastPlaybackSeconds))")
+                    } else if displayedSeconds > 0.5 {
+                        Text("Đã phát \(formatClock(displayedSeconds))")
                             .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(Color.white.opacity(0.82))
                     }
@@ -2343,34 +2637,61 @@ struct CinemaDetailPlayerView: View {
                 .background(Capsule().fill(Color.black.opacity(0.72)))
                 .overlay(Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.8))
                 .padding(.horizontal, 22)
-                .padding(.bottom, 6)
+                .padding(.bottom, 4)
+                .allowsHitTesting(false)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             GeometryReader { geo in
                 let totalW = max(1, geo.size.width)
                 let fillW = totalW * progressRatio
-                ZStack(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.white.opacity(showTopHUD ? 0.30 : 0.16))
-                    if fillW > 0 {
+                let barHeight: CGFloat = (showTopHUD || isSwipeSeeking || isScrubbingBar) && !isScreenLocked ? 6 : 2.5
+                ZStack(alignment: .bottomLeading) {
+                    Color.clear
+                    ZStack(alignment: .leading) {
                         Rectangle()
-                            .fill(isFastForwarding ? Color.yellow : CyberTheme.red)
-                            .frame(width: fillW)
+                            .fill(Color.white.opacity((showTopHUD || isSwipeSeeking) && !isScreenLocked ? 0.30 : 0.14))
+                        if fillW > 0 {
+                            Rectangle()
+                                .fill((isFastForwarding || isSwipeSeeking || isScrubbingBar) ? Color.yellow : CyberTheme.red)
+                                .frame(width: fillW)
+                        }
+                        if (showTopHUD || isSwipeSeeking || isScrubbingBar) && !isScreenLocked && videoDurationSeconds > 1 {
+                            Circle()
+                                .fill(Color.yellow)
+                                .frame(width: isScrubbingBar ? 14 : 11, height: isScrubbingBar ? 14 : 11)
+                                .shadow(color: Color.black.opacity(0.75), radius: 3)
+                                .offset(x: min(max(0, fillW - (isScrubbingBar ? 7 : 5.5)), totalW - (isScrubbingBar ? 14 : 11)))
+                        }
                     }
-                    if showTopHUD && videoDurationSeconds > 1 {
-                        Circle()
-                            .fill(Color.yellow)
-                            .frame(width: 9, height: 9)
-                            .shadow(color: Color.black.opacity(0.7), radius: 2)
-                            .offset(x: min(max(0, fillW - 4.5), totalW - 9))
-                    }
+                    .frame(height: barHeight)
+                    .padding(.bottom, (showTopHUD && !isScreenLocked) ? 8 : 2)
                 }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            guard canScrub else { return }
+                            let ratio = min(max(0, val.location.x / totalW), 1)
+                            scrubTargetSeconds = ratio * videoDurationSeconds
+                            if !isScrubbingBar {
+                                isScrubbingBar = true
+                                store.hapticImpact(.light)
+                            }
+                        }
+                        .onEnded { val in
+                            guard isScrubbingBar else { return }
+                            let ratio = min(max(0, val.location.x / totalW), 1)
+                            let targetSec = min(max(0, ratio * videoDurationSeconds), max(0, videoDurationSeconds - 1))
+                            isScrubbingBar = false
+                            commitSeekTo(targetSec)
+                            store.hapticImpact(.light)
+                        }
+                )
             }
-            .frame(height: showTopHUD ? 5 : 3)
-            .padding(.bottom, showTopHUD ? 4 : 2)
+            .frame(height: canScrub ? 30 : 8)
+            .allowsHitTesting(canScrub)
         }
-        .allowsHitTesting(false)
     }
 
     // MARK: - Slide-Over Landscape Drawer (Theme-Adaptive)
@@ -2613,12 +2934,137 @@ struct CinemaDetailPlayerView: View {
     }
 
     private func formatClock(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
-        return String(format: "%02d:%02d", m, s)
+        formatCinemaClock(seconds)
+    }
+
+    private func lockScreen() {
+        store.hapticImpact(.medium)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isScreenLocked = true
+            showTopHUD = false
+            showDrawer = false
+            isFastForwarding = false
+            isSwipeSeeking = false
+            isScrubbingBar = false
+            showUnlockChip = true
+        }
+        scheduleUnlockChipAutoHide(seconds: 2.2)
+    }
+
+    private func unlockScreen() {
+        store.hapticImpact(.light)
+        unlockHideTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isScreenLocked = false
+            showUnlockChip = false
+            showTopHUD = true
+        }
+    }
+
+    private func revealUnlockChipTemporarily() {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showUnlockChip.toggle()
+        }
+        if showUnlockChip {
+            scheduleUnlockChipAutoHide(seconds: 3.0)
+        } else {
+            unlockHideTask?.cancel()
+        }
+    }
+
+    private func scheduleUnlockChipAutoHide(seconds: Double) {
+        unlockHideTask?.cancel()
+        unlockHideTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                showUnlockChip = false
+            }
+        }
+    }
+
+    private func commitSeekTo(_ targetSeconds: Double) {
+        let clamped: Double = {
+            if videoDurationSeconds > 2 {
+                return min(max(0, targetSeconds), max(0, videoDurationSeconds - 1))
+            }
+            return max(0, targetSeconds)
+        }()
+        lastPlaybackSeconds = clamped
+        seekDeltaSeconds = 0
+        seekTargetSeconds = clamped
+        seekNonce = UUID()
+        flushCurrentWatchProgress(syncServer: true)
+    }
+
+    private func handlePlaybackTimeUpdate(secs: Double, dur: Double) {
+        if dur > 1 {
+            videoDurationSeconds = dur
+        }
+        if secs > 0.5 && !isSwipeSeeking && !isScrubbingBar {
+            lastPlaybackSeconds = secs
+            if let ep = currentEpisode {
+                if abs(secs - lastLocalSaveTime) >= 2.0 {
+                    lastLocalSaveTime = secs
+                    CinemaProgressStore.save(
+                        sourceId: effectiveSourceId,
+                        slug: effectiveSlug,
+                        ep: ep.ep,
+                        position: secs,
+                        duration: videoDurationSeconds
+                    )
+                }
+                let now = Date()
+                if abs(secs - lastServerSaveTime) >= 4.0 && now.timeIntervalSince(lastServerSaveDate) >= 10.0 {
+                    lastServerSaveTime = secs
+                    lastServerSaveDate = now
+                    let pid = (ep.postId?.isEmpty == false ? ep.postId : detail?.postId) ?? ""
+                    let posSnap = secs
+                    let durSnap = videoDurationSeconds
+                    Task {
+                        await saveWatchHistory(
+                            ep: ep,
+                            serverType: currentServerType,
+                            postId: pid,
+                            positionSec: posSnap,
+                            durationSec: durSnap
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func flushCurrentWatchProgress(syncServer: Bool) {
+        guard let ep = currentEpisode, lastPlaybackSeconds >= 1 else { return }
+        let pos = lastPlaybackSeconds
+        let dur = videoDurationSeconds
+        CinemaProgressStore.save(
+            sourceId: effectiveSourceId,
+            slug: effectiveSlug,
+            ep: ep.ep,
+            position: pos,
+            duration: dur
+        )
+        serverEpisodePositions[ep.ep] = CinemaEpisodeProgress(
+            positionSec: pos,
+            durationSec: dur,
+            updatedAt: Date().timeIntervalSince1970 * 1000.0
+        )
+        if syncServer {
+            lastServerSaveTime = pos
+            lastServerSaveDate = Date()
+            let pid = (ep.postId?.isEmpty == false ? ep.postId : detail?.postId) ?? ""
+            Task {
+                await saveWatchHistory(
+                    ep: ep,
+                    serverType: currentServerType,
+                    postId: pid,
+                    positionSec: pos,
+                    durationSec: dur
+                )
+            }
+        }
     }
 
     private func handleDoubleTapSeek(delta: Double) {
@@ -2636,13 +3082,19 @@ struct CinemaDetailPlayerView: View {
         pendingSeekDelta += delta
         seekDebounceTask?.cancel()
         seekDebounceTask = Task {
-            try? await Task.sleep(nanoseconds: 320_000_000)
+            try? await Task.sleep(nanoseconds: 260_000_000)
             guard !Task.isCancelled else { return }
             let totalDelta = pendingSeekDelta
             pendingSeekDelta = 0
             guard totalDelta != 0 else { return }
-            seekDeltaSeconds = totalDelta
-            seekNonce = UUID()
+            let targetSec = max(0, lastPlaybackSeconds + totalDelta)
+            if videoDurationSeconds > 2 {
+                commitSeekTo(min(videoDurationSeconds - 1, targetSec))
+            } else {
+                seekTargetSeconds = nil
+                seekDeltaSeconds = totalDelta
+                seekNonce = UUID()
+            }
         }
 
         seekHideTask?.cancel()
@@ -2704,6 +3156,9 @@ struct CinemaDetailPlayerView: View {
     private func loadDetail() async {
         activeSourceId = target.sourceId
         activeSlug = target.slug
+        if let eps = target.episodePositions {
+            serverEpisodePositions = eps
+        }
         if !target.sources.isEmpty {
             availableSources = target.sources
         }
@@ -2733,7 +3188,24 @@ struct CinemaDetailPlayerView: View {
         let slugEnc = cinemaQueryEncode(effectiveSlug)
         let srcEnc = cinemaQueryEncode(effectiveSourceId)
         do {
-            let res: CinemaDetailResponse = try await store.api.get("/api/cinema/detail?sourceId=\(srcEnc)&slug=\(slugEnc)")
+            async let detailTask: CinemaDetailResponse = store.api.get("/api/cinema/detail?sourceId=\(srcEnc)&slug=\(slugEnc)")
+            async let histTask: CinemaHistoryResponse? = try? store.api.get("/api/cinema/history")
+            let res = try await detailTask
+            if let hist = await histTask?.history,
+               let match = hist.first(where: { $0.slug == res.slug && ($0.sourceId ?? "3d4k") == (res.sourceId ?? effectiveSourceId) }) {
+                if let epMap = match.episodePositions {
+                    for (k, v) in epMap {
+                        serverEpisodePositions[k] = v
+                    }
+                }
+                if let pos = match.positionSec, pos > 0, !match.ep.isEmpty, serverEpisodePositions[match.ep] == nil {
+                    serverEpisodePositions[match.ep] = CinemaEpisodeProgress(
+                        positionSec: pos,
+                        durationSec: match.durationSec,
+                        updatedAt: match.updatedAt
+                    )
+                }
+            }
             applyLoadedDetail(res, sourceId: res.sourceId ?? effectiveSourceId, sourceName: res.sourceName)
 
             let preferredServer: String = {
@@ -2756,7 +3228,16 @@ struct CinemaDetailPlayerView: View {
             isLoadingDetail = false
 
             if let ep = startEp {
-                await playEpisode(ep, serverType: preferredServer)
+                let isInitialEp = (target.initialEp == nil || target.initialEp == ep.ep)
+                let savedSec = CinemaProgressStore.bestResumeSeconds(
+                    sourceId: effectiveSourceId,
+                    slug: effectiveSlug,
+                    ep: ep.ep,
+                    serverEpisodes: serverEpisodePositions,
+                    fallbackPos: isInitialEp ? target.initialPositionSec : nil,
+                    fallbackDur: isInitialEp ? target.initialDurationSec : nil
+                )
+                await playEpisode(ep, serverType: preferredServer, resumeAt: savedSec)
             }
         } catch {
             detailError = error.localizedDescription
@@ -2847,18 +3328,52 @@ struct CinemaDetailPlayerView: View {
         _ ep: CinemaEpisodeItem,
         serverType: String,
         forceReload: Bool = false,
-        resumeAt: Double = 0
+        resumeAt: Double? = nil
     ) async {
         if !forceReload && currentEpisode?.ep == ep.ep && currentServerType == serverType && embedURL != nil {
             return
         }
-        let switchingEpisode = (currentEpisode?.ep != ep.ep)
+        let switchingEpisode = (currentEpisode != nil && currentEpisode?.ep != ep.ep)
         if switchingEpisode {
+            flushCurrentWatchProgress(syncServer: true)
             lastPlaybackSeconds = 0
             videoDurationSeconds = 0
+            lastLocalSaveTime = 0
+            lastServerSaveTime = 0
         }
-        resumeAtSeconds = switchingEpisode ? 0 : max(0, resumeAt)
+        let resolvedResume: Double = {
+            if let explicit = resumeAt {
+                return max(0, explicit)
+            }
+            return CinemaProgressStore.bestResumeSeconds(
+                sourceId: effectiveSourceId,
+                slug: effectiveSlug,
+                ep: ep.ep,
+                serverEpisodes: serverEpisodePositions
+            )
+        }()
+        resumeAtSeconds = resolvedResume
+        if resolvedResume >= 5 {
+            lastPlaybackSeconds = resolvedResume
+            if !forceReload {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    reconnectToast = "Tiếp tục từ \(formatClock(resolvedResume))"
+                }
+                Task {
+                    try? await Task.sleep(nanoseconds: 2_200_000_000)
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        if reconnectToast?.hasPrefix("Tiếp tục từ") == true {
+                            reconnectToast = nil
+                        }
+                    }
+                }
+            }
+        } else if switchingEpisode {
+            lastPlaybackSeconds = 0
+        }
         isFastForwarding = false
+        isSwipeSeeking = false
+        isScrubbingBar = false
         pendingSeekDelta = 0
         seekDebounceTask?.cancel()
         seekHideTask?.cancel()
@@ -2913,8 +3428,9 @@ struct CinemaDetailPlayerView: View {
             playerReloadNonce = UUID()
             isLoadingStream = false
 
+            let initPos = resolvedResume > 0 ? resolvedResume : nil
             Task {
-                await saveWatchHistory(ep: ep, serverType: currentServerType, postId: pid)
+                await saveWatchHistory(ep: ep, serverType: currentServerType, postId: pid, positionSec: initPos, durationSec: nil)
             }
         } catch {
             streamError = error.localizedDescription
@@ -2922,8 +3438,14 @@ struct CinemaDetailPlayerView: View {
         }
     }
 
-    private func saveWatchHistory(ep: CinemaEpisodeItem, serverType: String, postId: String) async {
-        let payload: [String: Any] = [
+    private func saveWatchHistory(
+        ep: CinemaEpisodeItem,
+        serverType: String,
+        postId: String,
+        positionSec: Double? = nil,
+        durationSec: Double? = nil
+    ) async {
+        var payload: [String: Any] = [
             "slug": effectiveSlug,
             "sourceId": effectiveSourceId,
             "sourceName": effectiveSourceName,
@@ -2935,6 +3457,12 @@ struct CinemaDetailPlayerView: View {
             "sv": ep.sv ?? "1",
             "serverType": serverType
         ]
+        if let pos = positionSec, pos >= 0 {
+            payload["positionSec"] = Int(pos.rounded())
+        }
+        if let dur = durationSec, dur > 0 {
+            payload["durationSec"] = Int(dur.rounded())
+        }
         if let res: CinemaHistoryResponse = try? await store.api.post("/api/cinema/history", body: payload),
            let updated = res.history {
             onHistoryUpdated(updated)
@@ -2954,18 +3482,26 @@ private final class WeakCinemaScriptMessageHandler: NSObject, WKScriptMessageHan
     }
 }
 
-// MARK: - Protective UIKit Touch Overlay (YouTube Double-Tap ±10s & Hold-Right 2.0x)
+// MARK: - Protective UIKit Touch Overlay (Velocity Horizontal Swipe Seek, Double-Tap ±10s, 2.0x Hold, Lock-Safe)
 
 struct CinemaTouchGestureOverlay: UIViewRepresentable {
+    let isLocked: Bool
     let onSingleTap: () -> Void
     let onDoubleTapSeek: (Double) -> Void
     let onFastForwardChanged: (Bool) -> Void
+    let onSwipeSeekBegan: () -> Void
+    let onSwipeSeekDelta: (Double) -> Void
+    let onSwipeSeekEnded: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            isLocked: isLocked,
             onSingleTap: onSingleTap,
             onDoubleTapSeek: onDoubleTapSeek,
-            onFastForwardChanged: onFastForwardChanged
+            onFastForwardChanged: onFastForwardChanged,
+            onSwipeSeekBegan: onSwipeSeekBegan,
+            onSwipeSeekDelta: onSwipeSeekDelta,
+            onSwipeSeekEnded: onSwipeSeekEnded
         )
     }
 
@@ -2974,17 +3510,26 @@ struct CinemaTouchGestureOverlay: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = false
 
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = context.coordinator
 
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
+        singleTap.require(toFail: pan)
 
         let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.25
-        longPress.allowableMovement = 50
+        longPress.minimumPressDuration = 0.28
+        longPress.allowableMovement = 18
+        longPress.delegate = context.coordinator
+        longPress.require(toFail: pan)
 
+        view.addGestureRecognizer(pan)
         view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(singleTap)
         view.addGestureRecognizer(longPress)
@@ -2992,24 +3537,58 @@ struct CinemaTouchGestureOverlay: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.isLocked = isLocked
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onDoubleTapSeek = onDoubleTapSeek
         context.coordinator.onFastForwardChanged = onFastForwardChanged
+        context.coordinator.onSwipeSeekBegan = onSwipeSeekBegan
+        context.coordinator.onSwipeSeekDelta = onSwipeSeekDelta
+        context.coordinator.onSwipeSeekEnded = onSwipeSeekEnded
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isLocked: Bool
         var onSingleTap: () -> Void
         var onDoubleTapSeek: (Double) -> Void
         var onFastForwardChanged: (Bool) -> Void
+        var onSwipeSeekBegan: () -> Void
+        var onSwipeSeekDelta: (Double) -> Void
+        var onSwipeSeekEnded: (Bool) -> Void
+
+        private var lastPanX: CGFloat = 0
+        private var isPanActive: Bool = false
 
         init(
+            isLocked: Bool,
             onSingleTap: @escaping () -> Void,
             onDoubleTapSeek: @escaping (Double) -> Void,
-            onFastForwardChanged: @escaping (Bool) -> Void
+            onFastForwardChanged: @escaping (Bool) -> Void,
+            onSwipeSeekBegan: @escaping () -> Void,
+            onSwipeSeekDelta: @escaping (Double) -> Void,
+            onSwipeSeekEnded: @escaping (Bool) -> Void
         ) {
+            self.isLocked = isLocked
             self.onSingleTap = onSingleTap
             self.onDoubleTapSeek = onDoubleTapSeek
             self.onFastForwardChanged = onFastForwardChanged
+            self.onSwipeSeekBegan = onSwipeSeekBegan
+            self.onSwipeSeekDelta = onSwipeSeekDelta
+            self.onSwipeSeekEnded = onSwipeSeekEnded
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if isLocked {
+                return false
+            }
+            if let pan = gestureRecognizer as? UIPanGestureRecognizer, let v = pan.view {
+                let loc = pan.location(in: v)
+                if loc.y < 24 || loc.y > v.bounds.height - 24 {
+                    return false
+                }
+                let vel = pan.velocity(in: v)
+                return abs(vel.x) > abs(vel.y) * 1.15 && abs(vel.x) > 12
+            }
+            return true
         }
 
         @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
@@ -3018,7 +3597,7 @@ struct CinemaTouchGestureOverlay: UIViewRepresentable {
         }
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, let v = gesture.view else { return }
+            guard !isLocked, gesture.state == .ended, let v = gesture.view else { return }
             let width = max(1, v.bounds.width)
             let x = gesture.location(in: v).x
             if x < width * 0.45 {
@@ -3031,6 +3610,10 @@ struct CinemaTouchGestureOverlay: UIViewRepresentable {
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            if isLocked {
+                onFastForwardChanged(false)
+                return
+            }
             switch gesture.state {
             case .began:
                 let v = gesture.view
@@ -3045,10 +3628,61 @@ struct CinemaTouchGestureOverlay: UIViewRepresentable {
                 break
             }
         }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let v = gesture.view else { return }
+            if isLocked {
+                if isPanActive {
+                    isPanActive = false
+                    onSwipeSeekEnded(false)
+                }
+                return
+            }
+
+            switch gesture.state {
+            case .began:
+                lastPanX = gesture.location(in: v).x
+                isPanActive = true
+                onSwipeSeekBegan()
+
+            case .changed:
+                guard isPanActive else { return }
+                let curX = gesture.location(in: v).x
+                let dx = curX - lastPanX
+                lastPanX = curX
+                guard abs(dx) > 0.1 else { return }
+
+                // Velocity-sensitive seek speed (slow = precise ~0.12s/pt, fast swipe = rapid up to 2.4s/pt)
+                let absV = Double(abs(gesture.velocity(in: v).x))
+                let secondsPerPoint: Double
+                if absV <= 100.0 {
+                    secondsPerPoint = 0.12
+                } else if absV <= 500.0 {
+                    secondsPerPoint = 0.12 + ((absV - 100.0) / 400.0) * 0.43
+                } else {
+                    let boost = min(1.85, ((absV - 500.0) / 1000.0) * 1.85)
+                    secondsPerPoint = 0.55 + boost
+                }
+                onSwipeSeekDelta(Double(dx) * secondsPerPoint)
+
+            case .ended:
+                guard isPanActive else { return }
+                isPanActive = false
+                onSwipeSeekEnded(true)
+
+            case .cancelled, .failed:
+                guard isPanActive else { return }
+                isPanActive = false
+                onSwipeSeekEnded(false)
+
+            default:
+                break
+            }
+        }
     }
 }
 
-// MARK: - Strict Zero-Ad WKWebView Video Player (Iframe Wrapper + iOS ManagedMediaSource Fix)
+// MARK: - Strict Zero-Ad WKWebView Video Player (Iframe Wrapper + StreamFree/JW/HLS Seek + Auto-Resume)
 
 struct CinemaPlayerWebView: UIViewRepresentable {
     let embedURL: URL
@@ -3060,11 +3694,16 @@ struct CinemaPlayerWebView: UIViewRepresentable {
     let resumeSeconds: Double
     let seekNonce: UUID
     let seekDeltaSeconds: Double
+    let seekTargetSeconds: Double?
     let isFastForwarding: Bool
     let onPlaybackTime: (Double, Double) -> Void
     let onAutoRecover: (Double) -> Void
 
     private static let bridgeName = "cinemaBridge"
+
+    private var isDirectMedia: Bool {
+        streamType == "m3u8" || streamType == "mp4"
+    }
 
     func makeCoordinator() -> Coordinator {
         let refHost = referer.flatMap { URL(string: $0)?.host?.lowercased() }
@@ -3077,13 +3716,14 @@ struct CinemaPlayerWebView: UIViewRepresentable {
         )
     }
 
-    private static func buildDocumentStartScript(resumeSeconds: Int) -> WKUserScript {
+    private static func buildDocumentStartScript(resumeSeconds: Int, isDirectMedia: Bool) -> WKUserScript {
+        let directFlag = isDirectMedia ? "true" : "false"
         let js = """
         (function() {
           try {
             window.open = function() { return null; };
-            var nativeVideoEl = document.getElementById('nh-video');
-            if (window.self === window.top && !nativeVideoEl) return;
+            var isDirect = \(directFlag);
+            if (window.self === window.top && !isDirect) return;
 
             var origAdd = EventTarget.prototype.addEventListener;
             EventTarget.prototype.addEventListener = function(type, fn, opts) {
@@ -3122,26 +3762,29 @@ struct CinemaPlayerWebView: UIViewRepresentable {
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
     }
 
-    private static func buildDocumentEndScript(resumeSeconds: Int) -> WKUserScript {
+    private static func buildDocumentEndScript(resumeSeconds: Int, isDirectMedia: Bool) -> WKUserScript {
+        let directFlag = isDirectMedia ? "true" : "false"
         let js = """
         (function() {
           try {
             window.open = function() { return null; };
+            var isDirect = \(directFlag);
             var nativeVideoEl = document.getElementById('nh-video');
-            if (window.self === window.top && !nativeVideoEl) return;
+            if (window.self === window.top && !isDirect && !nativeVideoEl) return;
 
             var st = document.createElement('style');
-            st.textContent = 'html,body,#root,.player,#hrm-player,.jwplayer{margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;max-width:100%!important;max-height:100%!important;overflow:hidden!important;background:#000!important;} [id*="ads"],[class*="ads-"],.popup-ad,.banner-ad,.jw-controlbar,.jw-display,.jw-Menus,.jw-nextup-container{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}';
+            st.textContent = 'html,body,#root,#player-mount,.player,#hrm-player,.jwplayer{margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;max-width:100%!important;max-height:100%!important;overflow:hidden!important;background:#000!important;} video{width:100%!important;height:100%!important;object-fit:contain!important;background:#000!important;} [id*="ads"],[class*="ads-"],.popup-ad,.banner-ad,.jw-controlbar,.jw-display,.jw-Menus,.jw-nextup-container,.vp-bar,.vp-display,.vp-step,.vp-skip,.vp-popover,.vp-menu,.vp-shortcuts,.vp-stats,.vp-context,.vp-poster{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}';
             document.head && document.head.appendChild(st);
 
             var resumeTarget = \(resumeSeconds);
-            var didSeekResume = false;
+            var resumeSettled = resumeTarget < 5;
+            var resumeAppliedAt = 0;
+            var resumeAttempts = 0;
             var didInitialPlay = false;
             var lastTime = resumeTarget > 0 ? resumeTarget : 0;
             var lastDur = 0;
             var lastReported = 0;
             var recoverSent = false;
-            var seekWatchdog = null;
 
             function postBridge(payload) {
               try {
@@ -3164,6 +3807,19 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                   if (cand && typeof cand.on === 'function') return cand;
                 }
               } catch(e) {}
+              return null;
+            }
+
+            function findVideo() {
+              var v = document.querySelector('video');
+              if (v) return v;
+              var all = document.querySelectorAll('*');
+              for (var i = 0; i < all.length; i++) {
+                if (all[i].shadowRoot) {
+                  var sv = all[i].shadowRoot.querySelector('video');
+                  if (sv) return sv;
+                }
+              }
               return null;
             }
 
@@ -3190,23 +3846,85 @@ struct CinemaPlayerWebView: UIViewRepresentable {
               }
             }
 
-            function applyResumeSeek(playerObj, videoEl) {
-              if (didSeekResume || resumeTarget < 2) return;
-              didSeekResume = true;
+            function performSeek(targetSec) {
+              var v = findVideo();
+              var p = getPlayer();
+              var dur = getDuration(v, p);
+              if (dur > 1) lastDur = dur;
+              var target = Math.max(0, Number(targetSec) || 0);
+              if (dur > 2) target = Math.min(dur - 1, target);
+
+              resumeSettled = true;
+              lastTime = target;
+              postBridge({ type: 'time', seconds: target, duration: lastDur });
+
               try {
-                if (videoEl && Math.abs((videoEl.currentTime || 0) - resumeTarget) < 3) return;
+                if (p && typeof p.seek === 'function') {
+                  p.seek(target);
+                } else if (v) {
+                  v.currentTime = target;
+                  if (v.paused) {
+                    var pr = v.play();
+                    if (pr && pr.catch) pr.catch(function(){});
+                  }
+                  setTimeout(function() {
+                    try {
+                      var v2 = findVideo();
+                      if (v2 && v2.readyState >= 1 && !v2.seeking && Math.abs((v2.currentTime || 0) - target) > 3.5) {
+                        v2.currentTime = target;
+                      }
+                    } catch(e) {}
+                  }, 220);
+                }
+              } catch(e) {}
+            }
+
+            function applyResumeSeek(playerObj, videoEl) {
+              if (resumeSettled || resumeTarget < 5) return;
+              var dur = getDuration(videoEl, playerObj);
+              if (dur <= 2 && (!videoEl || videoEl.readyState < 1)) return;
+              var target = (dur > 5) ? Math.min(resumeTarget, dur - 2) : resumeTarget;
+              if (target < 5) {
+                resumeSettled = true;
+                return;
+              }
+              var cur = (videoEl && isFinite(videoEl.currentTime)) ? videoEl.currentTime : 0;
+              if (Math.abs(cur - target) < 4) {
+                resumeSettled = true;
+                return;
+              }
+              var now = Date.now();
+              if (resumeAppliedAt && (now - resumeAppliedAt) < 450) return;
+              if (resumeAttempts >= 5) {
+                resumeSettled = true;
+                return;
+              }
+              resumeAttempts++;
+              resumeAppliedAt = now;
+              try {
                 if (playerObj && typeof playerObj.seek === 'function') {
-                  playerObj.seek(resumeTarget);
-                } else if (videoEl && isFinite(videoEl.duration) && videoEl.duration > resumeTarget) {
-                  videoEl.currentTime = resumeTarget;
+                  playerObj.seek(target);
+                } else if (videoEl) {
+                  videoEl.currentTime = target;
                 }
               } catch(e) {}
             }
 
             window.addEventListener('message', function(ev) {
               var d = ev && ev.data;
-              if (!d || typeof d !== 'object') return;
-              var v = document.querySelector('video');
+              if (!d || typeof d !== 'object' || !d.cmd) return;
+
+              // Recursively forward to any nested child iframes
+              try {
+                var frames = document.querySelectorAll('iframe');
+                for (var i = 0; i < frames.length; i++) {
+                  if (frames[i].contentWindow && frames[i].contentWindow !== window) {
+                    frames[i].contentWindow.postMessage(d, '*');
+                  }
+                }
+              } catch(e) {}
+
+              var v = findVideo();
               var p = getPlayer();
 
               if (d.cmd === 'rate') {
@@ -3225,37 +3943,13 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                     p.setPlaybackRate(r);
                   }
                 } catch(e) {}
+              } else if (d.cmd === 'seekTo') {
+                performSeek(Number(d.time) || 0);
               } else if (d.cmd === 'seekBy') {
                 var delta = Number(d.delta) || 0;
                 if (!delta) return;
                 var cur = (v && isFinite(v.currentTime) && v.currentTime > 0) ? v.currentTime : lastTime;
-                var dur = getDuration(v, p);
-                if (dur > 1) lastDur = dur;
-                var target = Math.max(0, cur + delta);
-                if (dur > 5) target = Math.min(dur - 2, target);
-
-                lastTime = target;
-                postBridge({ type: 'time', seconds: target, duration: lastDur });
-
-                try {
-                  if (p && typeof p.seek === 'function') {
-                    p.seek(target);
-                  } else if (v) {
-                    v.currentTime = target;
-                  }
-                } catch(e) {}
-
-                if (seekWatchdog) clearTimeout(seekWatchdog);
-                var checkTarget = target;
-                seekWatchdog = setTimeout(function() {
-                  var vNow = document.querySelector('video');
-                  if (!vNow || recoverSent) return;
-                  var ct = isFinite(vNow.currentTime) ? vNow.currentTime : 0;
-                  var progressed = (ct >= checkTarget + 0.4) && !vNow.seeking && vNow.readyState >= 3;
-                  if (!vNow.paused && !progressed && (vNow.seeking || vNow.readyState < 3 || Math.abs(ct - checkTarget) < 0.25)) {
-                    triggerRecover('seek_fallback');
-                  }
-                }, 2800);
+                performSeek(cur + delta);
               }
             });
 
@@ -3266,22 +3960,35 @@ struct CinemaPlayerWebView: UIViewRepresentable {
               v.setAttribute('webkit-playsinline', '');
 
               v.addEventListener('loadedmetadata', function() {
+                applyResumeSeek(p, v);
                 reportProgress(v, p, true);
               });
 
               v.addEventListener('durationchange', function() {
+                applyResumeSeek(p, v);
                 reportProgress(v, p, true);
               });
 
               v.addEventListener('timeupdate', function() {
+                if (!resumeSettled && resumeTarget >= 5 && v.readyState >= 1) {
+                  applyResumeSeek(p, v);
+                }
                 if (isFinite(v.currentTime) && v.currentTime > 0.5) {
-                  lastTime = v.currentTime;
+                  if (resumeSettled || v.currentTime >= Math.max(0, resumeTarget - 5)) {
+                    lastTime = v.currentTime;
+                  }
                 }
                 reportProgress(v, p, false);
               });
 
               v.addEventListener('canplay', function() {
                 applyResumeSeek(p, v);
+                if (!didInitialPlay && v.paused) {
+                  try {
+                    var pr = v.play();
+                    if (pr && pr.catch) pr.catch(function(){});
+                  } catch(e) {}
+                }
                 reportProgress(v, p, true);
               });
 
@@ -3311,26 +4018,33 @@ struct CinemaPlayerWebView: UIViewRepresentable {
             var pollCount = 0;
             var iv = setInterval(function() {
               pollCount++;
-              var v = document.querySelector('video');
+              var v = findVideo();
               var p = getPlayer();
 
-              if (v) hookVideoElement(v, p);
+              if (v) {
+                hookVideoElement(v, p);
+                if (!resumeSettled && resumeTarget >= 5 && v.readyState >= 1) {
+                  applyResumeSeek(p, v);
+                }
+              }
 
               if (p && !hookedJW) {
                 hookedJW = true;
                 try {
                   p.on('time', function(ev) {
                     if (ev && isFinite(ev.position) && ev.position > 0.5) {
-                      lastTime = ev.position;
+                      if (resumeSettled || ev.position >= Math.max(0, resumeTarget - 5)) {
+                        lastTime = ev.position;
+                      }
                     }
                     if (ev && isFinite(ev.duration) && ev.duration > 1) {
                       lastDur = ev.duration;
                     }
-                    reportProgress(document.querySelector('video'), p, false);
+                    reportProgress(findVideo(), p, false);
                   });
                   p.on('firstFrame', function() {
                     didInitialPlay = true;
-                    var vNow = document.querySelector('video');
+                    var vNow = findVideo();
                     applyResumeSeek(p, vNow);
                     reportProgress(vNow, p, true);
                   });
@@ -3343,7 +4057,7 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                 } catch(e) {}
               }
 
-              // Trigger initial autoplay ONCE
+              // Trigger initial autoplay ONCE across JWPlayer, StreamFree, and direct HLS/MP4
               if (p && !didInitialPlay) {
                 try {
                   var s = p.getState ? p.getState() : '';
@@ -3353,7 +4067,7 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                     didInitialPlay = true;
                   }
                 } catch(e) {}
-              } else if (nativeVideoEl && !didInitialPlay && v && v.paused) {
+              } else if (!didInitialPlay && v && v.paused && v.readyState >= 1) {
                 try {
                   var pr0 = v.play();
                   if (pr0 && pr0.catch) pr0.catch(function(){});
@@ -3371,7 +4085,7 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                   }
                 } catch(e) {}
               }
-            }, 600);
+            }, 500);
           } catch(e) {}
         })();
         """
@@ -3388,8 +4102,8 @@ struct CinemaPlayerWebView: UIViewRepresentable {
             WeakCinemaScriptMessageHandler(context.coordinator),
             name: Self.bridgeName
         )
-        config.userContentController.addUserScript(Self.buildDocumentStartScript(resumeSeconds: Int(resumeSeconds)))
-        config.userContentController.addUserScript(Self.buildDocumentEndScript(resumeSeconds: Int(resumeSeconds)))
+        config.userContentController.addUserScript(Self.buildDocumentStartScript(resumeSeconds: Int(resumeSeconds), isDirectMedia: isDirectMedia))
+        config.userContentController.addUserScript(Self.buildDocumentEndScript(resumeSeconds: Int(resumeSeconds), isDirectMedia: isDirectMedia))
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -3407,7 +4121,7 @@ struct CinemaPlayerWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         let refBaseURL = referer.flatMap { URL(string: $0) }
-        let loadBaseURL = (streamType == "m3u8" || streamType == "mp4") ? (apiBaseURL ?? refBaseURL) : refBaseURL
+        let loadBaseURL = isDirectMedia ? (apiBaseURL ?? refBaseURL) : refBaseURL
         context.coordinator.allowedEmbedHost = embedURL.host?.lowercased()
         context.coordinator.allowedParentHost = refBaseURL?.host?.lowercased()
         context.coordinator.allowedApiHost = apiBaseURL?.host?.lowercased()
@@ -3420,8 +4134,8 @@ struct CinemaPlayerWebView: UIViewRepresentable {
             context.coordinator.lastFastForward = false
 
             webView.configuration.userContentController.removeAllUserScripts()
-            webView.configuration.userContentController.addUserScript(Self.buildDocumentStartScript(resumeSeconds: Int(resumeSeconds)))
-            webView.configuration.userContentController.addUserScript(Self.buildDocumentEndScript(resumeSeconds: Int(resumeSeconds)))
+            webView.configuration.userContentController.addUserScript(Self.buildDocumentStartScript(resumeSeconds: Int(resumeSeconds), isDirectMedia: isDirectMedia))
+            webView.configuration.userContentController.addUserScript(Self.buildDocumentEndScript(resumeSeconds: Int(resumeSeconds), isDirectMedia: isDirectMedia))
 
             let escapedSrc = embedURL.absoluteString
                 .replacingOccurrences(of: "&", with: "&amp;")
@@ -3430,7 +4144,7 @@ struct CinemaPlayerWebView: UIViewRepresentable {
                 .replacingOccurrences(of: ">", with: "&gt;")
 
             let wrapperHTML: String
-            if streamType == "m3u8" || streamType == "mp4" {
+            if isDirectMedia {
                 let hasSub = (subtitleURL?.isEmpty == false)
                 let subTrackTag: String = {
                     guard let sub = subtitleURL, !sub.isEmpty else { return "" }
@@ -3503,13 +4217,20 @@ struct CinemaPlayerWebView: UIViewRepresentable {
             )
         }
 
-        if context.coordinator.lastSeekNonce != seekNonce && seekDeltaSeconds != 0 {
+        if context.coordinator.lastSeekNonce != seekNonce {
             context.coordinator.lastSeekNonce = seekNonce
-            let deltaVal = seekDeltaSeconds
-            webView.evaluateJavaScript(
-                "window.__nhPostToPlayer && window.__nhPostToPlayer({ cmd: 'seekBy', delta: \(deltaVal) });",
-                completionHandler: nil
-            )
+            if let targetVal = seekTargetSeconds {
+                webView.evaluateJavaScript(
+                    "window.__nhPostToPlayer && window.__nhPostToPlayer({ cmd: 'seekTo', time: \(targetVal) });",
+                    completionHandler: nil
+                )
+            } else if seekDeltaSeconds != 0 {
+                let deltaVal = seekDeltaSeconds
+                webView.evaluateJavaScript(
+                    "window.__nhPostToPlayer && window.__nhPostToPlayer({ cmd: 'seekBy', delta: \(deltaVal) });",
+                    completionHandler: nil
+                )
+            }
         }
     }
 

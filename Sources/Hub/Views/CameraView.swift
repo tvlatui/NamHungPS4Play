@@ -16,6 +16,13 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     }
 }
 
+enum CameraStatsPeriod: String, CaseIterable, Identifiable {
+    case day = "Ngày"
+    case week = "Tuần"
+    case month = "Tháng"
+    var id: String { rawValue }
+}
+
 struct LiveStreamTarget: Identifiable {
     let id: String
     let camera: String
@@ -181,6 +188,37 @@ struct CameraView: View {
                             }
                         }
 
+                        // Latest Snapshots placed ABOVE Thống kê | Cam Sân | Cam Kho
+                        VStack(alignment: .leading, spacing: 8) {
+                            CyberSectionHeader(
+                                title: "// HÌNH ẢNH MỚI NHẤT",
+                                trailing: "PHÁT HIỆN AI",
+                                accent: CyberTheme.green
+                            )
+
+                            HStack(spacing: 10) {
+                                LatestSnapshotTile(
+                                    title: "CAM SÂN",
+                                    accent: CyberTheme.magenta,
+                                    snapshotURL: store.frigate?.sanSnapshots?.first.flatMap { store.snapshotURL(for: $0.id) },
+                                    latestEvent: store.frigate?.sanSnapshots?.first,
+                                    onOpenEvent: { snap in
+                                        selectedEvent = snap
+                                    }
+                                )
+
+                                LatestSnapshotTile(
+                                    title: "CAM KHO",
+                                    accent: CyberTheme.cyan,
+                                    snapshotURL: store.frigate?.khoSnapshots?.first.flatMap { store.snapshotURL(for: $0.id) },
+                                    latestEvent: store.frigate?.khoSnapshots?.first,
+                                    onOpenEvent: { snap in
+                                        selectedEvent = snap
+                                    }
+                                )
+                            }
+                        }
+
                         // Cyber Segmented Bar: Thống kê | Cam Sân | Cam Kho
                         CyberSegmentedBar(
                             options: CameraFilter.allCases.map { ($0, $0.rawValue.uppercased()) },
@@ -191,13 +229,7 @@ struct CameraView: View {
                         if filter == .all {
                             CameraStatsSection(
                                 stats: store.frigateStats,
-                                frigate: store.frigate,
                                 selectedDate: selectedDate,
-                                sanSnapshotURL: store.frigate?.sanSnapshots?.first.flatMap { store.snapshotURL(for: $0.id) },
-                                khoSnapshotURL: store.frigate?.khoSnapshots?.first.flatMap { store.snapshotURL(for: $0.id) },
-                                onOpenEvent: { snap in
-                                    selectedEvent = snap
-                                },
                                 onSelectDate: { dStr, hr in
                                     store.hapticImpact(.light)
                                     selectedDate = dStr
@@ -233,8 +265,8 @@ struct CameraView: View {
                     Task { await store.fetchFrigate() }
                 }
             }
-            .task(id: store.selectedTab == .camera && filter == .all) {
-                guard store.selectedTab == .camera && filter == .all else { return }
+            .task(id: store.selectedTab == .camera) {
+                guard store.selectedTab == .camera else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 12_000_000_000)
                     if Task.isCancelled { break }
@@ -282,7 +314,7 @@ struct CameraView: View {
         let dates = timelineData?.availableDates ?? []
         let activeDate = timelineData?.date ?? selectedDate
         let oldestDate = timelineData?.earliestDate ?? dates.last ?? ""
-        let retention = timelineData?.retentionDays ?? store.frigateStats?.retentionDays ?? 10
+        let diskDaysCount = max(dates.count, timelineData?.retentionDays ?? store.frigateStats?.dailyStats?.count ?? 0)
         let camAccent = (cameraId == "cam_b852504c") ? CyberTheme.cyan : CyberTheme.magenta
         let allEvents = timelineData?.events ?? []
         let filteredEvents = filterCameraEvents(
@@ -296,7 +328,7 @@ struct CameraView: View {
         VStack(alignment: .leading, spacing: 12) {
             let rangeText = oldestDate.isEmpty ? nil : "\(formatCameraDayMonth(oldestDate)) – \(formatCameraDayMonth(dates.first ?? activeDate))"
             CyberSectionHeader(
-                title: "// CHỌN NGÀY · LƯU \(retention) NGÀY",
+                title: "// CHỌN NGÀY · \(diskDaysCount) NGÀY LƯU",
                 trailing: rangeText,
                 accent: camAccent
             )
@@ -849,83 +881,145 @@ struct DayAlertsSheet: View {
     }
 }
 
-// MARK: - Camera Statistics Dashboard (Tab "Thống kê")
+// MARK: - Camera Statistics Dashboard (Tab "Thống kê" with Ngày / Tuần / Tháng)
 struct CameraStatsSection: View {
     let stats: FrigateStatsResponse?
-    let frigate: FrigateResponse?
     let selectedDate: String
-    let sanSnapshotURL: URL?
-    let khoSnapshotURL: URL?
-    let onOpenEvent: (FrigateSnapshot) -> Void
     let onSelectDate: (String, Int?) -> Void
 
-    private func cameraInfo(_ camId: String) -> FrigateCamera? {
-        stats?.cameras?.first(where: { $0.name == camId })
+    @State private var period: CameraStatsPeriod = .day
+
+    private static let ymdFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = vnCameraTZ
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private func calendarWindowDays(count: Int, latestYmd: String, allDays: [FrigateDailyStat]) -> [FrigateDailyStat] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = vnCameraTZ
+        let anchorDate = Self.ymdFmt.date(from: latestYmd) ?? Date()
+        let anchorStart = cal.startOfDay(for: anchorDate)
+        var map: [String: FrigateDailyStat] = [:]
+        for d in allDays {
+            map[d.date] = d
+        }
+        var out: [FrigateDailyStat] = []
+        for offset in stride(from: count - 1, through: 0, by: -1) {
+            if let dt = cal.date(byAdding: .day, value: -offset, to: anchorStart) {
+                let key = Self.ymdFmt.string(from: dt)
+                out.append(map[key] ?? FrigateDailyStat(date: key, san: 0, kho: 0, total: 0))
+            }
+        }
+        return out
     }
 
     var body: some View {
         if let st = stats, st.ok == true {
+            let allDays = st.dailyStats ?? []
+            let todayKey = st.today ?? st.latestDate ?? Self.ymdFmt.string(from: Date())
+            let weekDays = calendarWindowDays(count: 7, latestYmd: todayKey, allDays: allDays)
+            let monthDays = calendarWindowDays(count: 30, latestYmd: todayKey, allDays: allDays)
+            let savedDaysCount = max(allDays.count, st.recordedDates?.count ?? 0)
+
+            let kpiTitle: String = {
+                switch period {
+                case .day: return "HÔM NAY"
+                case .week: return "7 NGÀY"
+                case .month: return "30 NGÀY"
+                }
+            }()
+            let totalCount: Int = {
+                switch period {
+                case .day: return st.todayTotal ?? 0
+                case .week: return weekDays.reduce(0) { $0 + $1.total }
+                case .month: return monthDays.reduce(0) { $0 + $1.total }
+                }
+            }()
+            let sanCount: Int = {
+                switch period {
+                case .day: return st.todaySan ?? 0
+                case .week: return weekDays.reduce(0) { $0 + $1.san }
+                case .month: return monthDays.reduce(0) { $0 + $1.san }
+                }
+            }()
+            let khoCount: Int = {
+                switch period {
+                case .day: return st.todayKho ?? 0
+                case .week: return weekDays.reduce(0) { $0 + $1.kho }
+                case .month: return monthDays.reduce(0) { $0 + $1.kho }
+                }
+            }()
+
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
-                    StatCountBox(title: "HÔM NAY", value: "\(st.todayTotal ?? 0)", sub: "TỔNG LƯỢT", tint: CyberTheme.yellow)
-                    StatCountBox(title: "CAM SÂN", value: "\(st.todaySan ?? 0)", sub: "NGƯỜI", tint: CyberTheme.magenta)
-                    StatCountBox(title: "CAM KHO", value: "\(st.todayKho ?? 0)", sub: "NGƯỜI", tint: CyberTheme.cyan)
+                    StatCountBox(title: kpiTitle, value: "\(totalCount)", sub: "TỔNG LƯỢT", tint: CyberTheme.yellow)
+                    StatCountBox(title: "CAM SÂN", value: "\(sanCount)", sub: "NGƯỜI", tint: CyberTheme.magenta)
+                    StatCountBox(title: "CAM KHO", value: "\(khoCount)", sub: "NGƯỜI", tint: CyberTheme.cyan)
                 }
 
-                if let hourly = st.hourlyToday, !hourly.isEmpty {
-                    let todayKey = st.today ?? st.latestDate ?? ""
-                    InteractiveHourlyChart(
-                        hourly: hourly,
-                        selectedHour: nil,
-                        accent: CyberTheme.cyan,
-                        title: "// PHÂN BỔ 24 GIỜ HÔM NAY",
-                        trailing: "LƯU \(st.retentionDays ?? 10) NGÀY",
-                        onTapHour: { hr in
-                            if !todayKey.isEmpty {
-                                onSelectDate(todayKey, hr)
-                            }
+                VStack(spacing: 10) {
+                    CyberSegmentedBar(
+                        options: CameraStatsPeriod.allCases.map { ($0, $0.rawValue.uppercased()) },
+                        selection: $period,
+                        accent: CyberTheme.cyan
+                    )
+
+                    switch period {
+                    case .day:
+                        if let hourly = st.hourlyToday, !hourly.isEmpty {
+                            InteractiveHourlyChart(
+                                hourly: hourly,
+                                selectedHour: nil,
+                                accent: CyberTheme.cyan,
+                                title: "// PHÂN BỔ NGÀY · HÔM NAY",
+                                trailing: "\(savedDaysCount) NGÀY LƯU",
+                                onTapHour: { hr in
+                                    if !todayKey.isEmpty {
+                                        onSelectDate(todayKey, hr)
+                                    }
+                                }
+                            )
                         }
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    CyberSectionHeader(
-                        title: "// HÌNH ẢNH MỚI NHẤT · 2 SNAPSHOT",
-                        trailing: "PHÁT HIỆN AI",
-                        accent: CyberTheme.green
-                    )
-
-                    HStack(spacing: 10) {
-                        LatestSnapshotTile(
-                            title: "CAM SÂN",
-                            accent: CyberTheme.magenta,
-                            snapshotURL: sanSnapshotURL,
-                            latestEvent: frigate?.sanSnapshots?.first,
-                            onOpenEvent: onOpenEvent
-                        )
-
-                        LatestSnapshotTile(
-                            title: "CAM KHO",
+                    case .week:
+                        InteractiveDailyDistributionChart(
+                            days: weekDays,
                             accent: CyberTheme.cyan,
-                            snapshotURL: khoSnapshotURL,
-                            latestEvent: frigate?.khoSnapshots?.first,
-                            onOpenEvent: onOpenEvent
+                            title: "// PHÂN BỔ TUẦN · 7 NGÀY",
+                            trailing: "\(totalCount) LƯỢT",
+                            showTopValues: true,
+                            onTapDate: { dStr in
+                                onSelectDate(dStr, nil)
+                            }
+                        )
+                    case .month:
+                        InteractiveDailyDistributionChart(
+                            days: monthDays,
+                            accent: CyberTheme.cyan,
+                            title: "// PHÂN BỔ THÁNG · 30 NGÀY",
+                            trailing: "\(totalCount) LƯỢT",
+                            showTopValues: false,
+                            onTapDate: { dStr in
+                                onSelectDate(dStr, nil)
+                            }
                         )
                     }
                 }
 
-                if let days = st.dailyStats, !days.isEmpty {
-                    let oldest = st.earliestDate ?? days.last?.date ?? ""
-                    let newest = st.latestDate ?? days.first?.date ?? ""
+                if !allDays.isEmpty {
+                    let oldest = st.earliestDate ?? allDays.last?.date ?? ""
+                    let newest = st.latestDate ?? allDays.first?.date ?? ""
                     VStack(alignment: .leading, spacing: 8) {
                         CyberSectionHeader(
-                            title: "// LỊCH SỬ \(days.count) NGÀY ĐANG LƯU",
+                            title: "// LỊCH SỬ \(allDays.count) NGÀY ĐANG LƯU",
                             trailing: oldest.isEmpty ? nil : "\(formatCameraDayMonth(oldest)) – \(formatCameraDayMonth(newest))",
                             accent: CyberTheme.magenta
                         )
                         CyberPanelCard(accent: CyberTheme.magenta, cut: 13, paddingH: 0, paddingV: 4) {
                             VStack(spacing: 0) {
-                                ForEach(Array(days.enumerated()), id: \.element.id) { idx, day in
+                                ForEach(Array(allDays.enumerated()), id: \.element.id) { idx, day in
                                     let isSelected = day.date == selectedDate
                                     Button {
                                         onSelectDate(day.date, nil)
@@ -955,7 +1049,7 @@ struct CameraStatsSection: View {
                                         .background(isSelected ? CyberTheme.cyan.opacity(0.12) : Color.clear)
                                     }
                                     .buttonStyle(.plain)
-                                    if idx < days.count - 1 {
+                                    if idx < allDays.count - 1 {
                                         Rectangle()
                                             .fill(CyberTheme.magenta.opacity(0.18))
                                             .frame(height: 1)
@@ -969,6 +1063,87 @@ struct CameraStatsSection: View {
             }
         } else {
             PlaceholderCard(text: "// ĐANG TẢI THỐNG KÊ FRIGATE AI...")
+        }
+    }
+}
+
+// MARK: - Interactive Daily Distribution Chart (Tuần / Tháng)
+struct InteractiveDailyDistributionChart: View {
+    let days: [FrigateDailyStat]
+    let accent: Color
+    let title: String
+    let trailing: String
+    let showTopValues: Bool
+    let onTapDate: (String) -> Void
+
+    var body: some View {
+        let maxVal = max(1, days.map(\.total).max() ?? 1)
+        let count = days.count
+        let barSpacing: CGFloat = count <= 10 ? 7 : 2.5
+
+        CyberPanelCard(accent: accent, cut: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Text(trailing)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(CyberChamferShape(cut: 5).fill(accent.opacity(0.16)))
+                        .overlay(CyberChamferShape(cut: 5).stroke(accent.opacity(0.5), lineWidth: 0.9))
+                        .foregroundStyle(accent)
+                }
+
+                HStack(alignment: .bottom, spacing: barSpacing) {
+                    ForEach(Array(days.enumerated()), id: \.element.id) { idx, day in
+                        let ratio = CGFloat(day.total) / CGFloat(maxVal)
+                        let showAxisLabel = showTopValues || idx == 0 || idx == count - 1 || idx % 6 == 0
+                        Button {
+                            if day.total > 0 {
+                                onTapDate(day.date)
+                            }
+                        } label: {
+                            VStack(spacing: 3) {
+                                if showTopValues {
+                                    Text(day.total > 0 ? "\(day.total)" : "")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(CyberTheme.yellow)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                }
+                                RoundedRectangle(cornerRadius: count <= 10 ? 3.5 : 2, style: .continuous)
+                                    .fill(
+                                        day.total > 0
+                                            ? LinearGradient(
+                                                colors: [accent, CyberTheme.magenta],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                            : LinearGradient(colors: [CyberTheme.muted.opacity(0.18)], startPoint: .top, endPoint: .bottom)
+                                    )
+                                    .frame(height: max(4, ratio * 70))
+                                    .shadow(color: day.total > 0 ? accent.opacity(0.35) : .clear, radius: 3)
+                                if showAxisLabel {
+                                    Text(formatCameraDayMonth(day.date))
+                                        .font(.system(size: showTopValues ? 8.5 : 7.8, weight: .semibold, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(CyberTheme.muted)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                } else {
+                                    Text(" ")
+                                        .font(.system(size: 7.8))
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(height: showTopValues ? 106 : 92)
+            }
         }
     }
 }
