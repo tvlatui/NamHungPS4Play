@@ -407,6 +407,17 @@ final class HubStore: ObservableObject {
         }
     }
 
+    func fetchPlaybackDay(camera: String, date: String?) async -> FrigatePlaybackDayResponse? {
+        do {
+            let camEnc = camera.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? camera
+            let dateQuery = (date != nil && !date!.isEmpty) ? "&date=\(date!)" : ""
+            let data: FrigatePlaybackDayResponse = try await api.get("/api/frigate/playback-day?camera=\(camEnc)\(dateQuery)")
+            return data
+        } catch {
+            return nil
+        }
+    }
+
     func fetchEventsBefore(camera: String, before: Double, limit: Int = 16) async -> FrigateEventsPageResponse? {
         do {
             let camEnc = camera.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? camera
@@ -625,6 +636,11 @@ final class HubStore: ObservableObject {
     func hlsStreamURL(for camera: String) -> URL? {
         let encoded = camera.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? camera
         return api.url(for: "/api/go2rtc/stream.m3u8?src=\(encoded)&mp4")
+    }
+
+    func vodStreamURL(camera: String, start: Int, end: Int) -> URL? {
+        let encoded = camera.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? camera
+        return api.url(for: "/api/frigate/vod/\(encoded)/start/\(start)/end/\(end)/master.m3u8")
     }
 
     func liveCameraSnapshotURL(for camera: String, tick: Int) -> URL? {

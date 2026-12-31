@@ -285,11 +285,12 @@ struct CameraView: View {
                     }
                 }
             }
-            .sheet(item: $activeLive) { target in
+            .fullScreenCover(item: $activeLive) { target in
                 LivePlayerSheet(
-                    title: target.title,
-                    streamURL: store.hlsStreamURL(for: target.camera)
+                    camera: target.camera,
+                    title: target.title
                 )
+                .environmentObject(store)
             }
             .sheet(item: $selectedEvent) { snap in
                 EventDetailSheet(snap: snap)
@@ -1287,96 +1288,6 @@ struct SnapshotCard: View {
         .background(CyberTheme.cardBg.opacity(0.96))
         .clipShape(CyberChamferShape(cut: 11))
         .overlay(CyberChamferShape(cut: 11).stroke(AppThemeManager.current == .cyberpunk ? accent.opacity(0.45) : CyberTheme.cardBorder, lineWidth: 1.0))
-    }
-}
-
-struct LivePlayerSheet: View {
-    let title: String
-    let streamURL: URL?
-    @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-
-    private func startPlayback() {
-        player?.pause()
-        player = nil
-        guard let streamURL else { return }
-        let p = AVPlayer(url: streamURL)
-        p.automaticallyWaitsToMinimizeStalling = true
-        p.play()
-        self.player = p
-    }
-
-    var body: some View {
-        ZStack {
-            SolarCyberBackdrop()
-
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Button {
-                        startPlayback()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(CyberTheme.cyan)
-                            .frame(width: 34, height: 34)
-                            .background(CyberChamferShape(cut: 8).fill(CyberTheme.cardBg))
-                            .overlay(CyberChamferShape(cut: 8).stroke(CyberTheme.cyan.opacity(0.6), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Tải lại luồng")
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("// LIVE.FEED · H.264")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(CyberTheme.magenta)
-                        Text(title)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(CyberTheme.headerInk)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text("ĐÓNG ✕")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(CyberTheme.yellow)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(CyberChamferShape(cut: 8).fill(CyberTheme.cardBg))
-                            .overlay(CyberChamferShape(cut: 8).stroke(CyberTheme.yellow.opacity(0.65), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                ZStack {
-                    Color.black
-                    if let player {
-                        VideoPlayer(player: player)
-                    } else {
-                        VStack(spacing: 10) {
-                            ProgressView().tint(CyberTheme.cyan)
-                            Text("// ĐANG KẾT NỐI LUỒNG HD...")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(CyberTheme.cyan)
-                        }
-                    }
-                }
-                .clipShape(CyberChamferShape(cut: 14))
-                .overlay(CyberChamferShape(cut: 14).stroke(CyberTheme.cyan.opacity(0.6), lineWidth: 1.2))
-                .padding(.horizontal, 10)
-                .padding(.bottom, 16)
-            }
-        }
-        .onAppear { startPlayback() }
-        .onDisappear {
-            player?.pause()
-            player = nil
-        }
     }
 }
 

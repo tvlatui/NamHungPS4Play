@@ -21,10 +21,16 @@ jobs:
       - name: Checkout NamHungPS4Play iOS
         uses: actions/checkout@v4
 
-      - name: Install build tools (cmake, ninja, xcodegen, protobuf)
+      - name: Install XcodeGen
         run: |
-          brew install cmake ninja xcodegen protobuf
-          python3 -m pip install --break-system-packages protobuf grpcio-tools
+          if curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip \
+            && unzip -qo /tmp/xcodegen.zip -d /tmp/xg \
+            && (cd /tmp/xg/xcodegen && ./install.sh) \
+            && xcodegen --version; then
+            echo "Installed prebuilt XcodeGen"
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
 
       - name: Set version numbers (single source of truth from project.yml)
         id: ver
@@ -50,6 +56,12 @@ jobs:
             /tmp/ios-deps
             Vendor/chiaki
           key: ios-chiaki-deps-v1
+
+      - name: Install cross-compile tools (only on cache miss)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja protobuf
+          python3 -m pip install --break-system-packages protobuf grpcio-tools
 
       - name: Cross-compile libevent (static arm64-apple-ios)
         if: steps.cache-deps.outputs.cache-hit != 'true'

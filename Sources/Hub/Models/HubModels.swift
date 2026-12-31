@@ -332,6 +332,37 @@ struct FrigateDailyStat: Codable, Identifiable {
     let total: Int
 }
 
+struct FrigatePlaybackSegment: Codable, Identifiable, Hashable {
+    var id: Double { s }
+    let s: Double
+    let e: Double
+    let d: Double
+    let m: Int?
+    let o: Int?
+}
+
+struct FrigatePlaybackEvent: Codable, Identifiable, Hashable {
+    let id: String
+    let s: Double
+    let e: Double
+    let label: String?
+    let score: Int?
+    let hasClip: Bool?
+}
+
+struct FrigatePlaybackDayResponse: Codable {
+    let ok: Bool?
+    let camera: String?
+    let date: String?
+    let today: String?
+    let dayStart: Double?
+    let dayEnd: Double?
+    let availableDates: [String]?
+    let segments: [FrigatePlaybackSegment]?
+    let events: [FrigatePlaybackEvent]?
+    let error: String?
+}
+
 struct IntercomLiveStartResponse: Codable {
     let ok: Bool?
     let sid: String?
