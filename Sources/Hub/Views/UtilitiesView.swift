@@ -1,11 +1,54 @@
 import SwiftUI
 import UIKit
 
+enum HubAppIconOption: String, CaseIterable, Identifiable {
+    case neon = "neon"
+    case glitch = "glitch"
+    case classic = "classic"
+
+    var id: String { rawValue }
+
+    var alternateIconName: String? {
+        switch self {
+        case .neon: return nil
+        case .glitch: return "AppIconGlitch"
+        case .classic: return "AppIconClassic"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .neon: return "Neon Home"
+        case .glitch: return "Cyber Glitch"
+        case .classic: return "Classic"
+        }
+    }
+
+    var previewImage: String {
+        switch self {
+        case .neon: return "IconPreviewNeon"
+        case .glitch: return "IconPreviewGlitch"
+        case .classic: return "IconPreviewClassic"
+        }
+    }
+
+    static func from(alternateName: String?) -> HubAppIconOption {
+        switch alternateName {
+        case "AppIconGlitch": return .glitch
+        case "AppIconClassic": return .classic
+        default: return .neon
+        }
+    }
+}
+
 struct UtilitiesView: View {
     @EnvironmentObject private var store: HubStore
     @Environment(\.openURL) private var openURL
     @State private var showSettings = false
     @State private var showShare = false
+    @State private var activeIcon: HubAppIconOption = HubAppIconOption.from(alternateName: UIApplication.shared.alternateIconName)
+    @State private var isSwitchingIcon = false
+    @State private var iconErrorMessage: String? = nil
 
     private var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0"
@@ -109,6 +152,72 @@ struct UtilitiesView: View {
                                 }
                                 .padding(.horizontal, 1)
                             }
+                        }
+
+                        // 1b. App Icon Selector (iOS Alternate Icons)
+                        VStack(alignment: .leading, spacing: 8) {
+                            CyberSectionHeader(
+                                title: "// ICON ỨNG DỤNG",
+                                trailing: activeIcon.title.uppercased(),
+                                accent: CyberTheme.cyan
+                            )
+
+                            HStack(spacing: 10) {
+                                ForEach(HubAppIconOption.allCases) { option in
+                                    let isSelected = activeIcon == option
+                                    Button {
+                                        selectAppIcon(option)
+                                    } label: {
+                                        VStack(spacing: 6) {
+                                            ZStack(alignment: .topTrailing) {
+                                                Image(option.previewImage)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 58, height: 58)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                            .stroke(isSelected ? CyberTheme.cyan : CyberTheme.cardBorder, lineWidth: isSelected ? 2 : 1)
+                                                    )
+
+                                                if isSelected {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.system(size: 16, weight: .bold))
+                                                        .foregroundStyle(CyberTheme.cyan)
+                                                        .background(Circle().fill(CyberTheme.cardBg))
+                                                        .offset(x: 4, y: -4)
+                                                }
+                                            }
+
+                                            Text(option.title)
+                                                .font(.system(size: 10.5, weight: isSelected ? .black : .semibold, design: .rounded))
+                                                .foregroundStyle(isSelected ? CyberTheme.cyan : CyberTheme.textPrimary)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            CyberChamferShape(cut: 10)
+                                                .fill(isSelected ? CyberTheme.cardAlt : CyberTheme.cardBg)
+                                        )
+                                        .overlay(
+                                            CyberChamferShape(cut: 10)
+                                                .stroke(isSelected ? CyberTheme.cyan : CyberTheme.cardBorder, lineWidth: isSelected ? 1.5 : 0.9)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isSwitchingIcon)
+                                }
+                            }
+
+                            if let err = iconErrorMessage {
+                                Text(err)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(CyberTheme.red)
+                            }
+                        }
+                        .onAppear {
+                            activeIcon = HubAppIconOption.from(alternateName: UIApplication.shared.alternateIconName)
                         }
 
                         // 2. Compact 2x2 Grid for Native System Utilities
@@ -309,6 +418,29 @@ struct UtilitiesView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(CyberTheme.muted)
                         .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func selectAppIcon(_ option: HubAppIconOption) {
+        guard option != activeIcon else { return }
+        guard UIApplication.shared.supportsAlternateIcons else {
+            iconErrorMessage = "Thiết bị không hỗ trợ đổi icon"
+            return
+        }
+        store.hapticImpact(.medium)
+        isSwitchingIcon = true
+        iconErrorMessage = nil
+        UIApplication.shared.setAlternateIconName(option.alternateIconName) { error in
+            DispatchQueue.main.async {
+                self.isSwitchingIcon = false
+                if let error {
+                    self.iconErrorMessage = error.localizedDescription
+                    self.store.hapticError()
+                } else {
+                    self.activeIcon = option
+                    self.store.hapticSuccess()
                 }
             }
         }
